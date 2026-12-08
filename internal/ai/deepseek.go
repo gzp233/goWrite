@@ -1,0 +1,121 @@
+package ai
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+)
+
+// DeepSeekProvider streams completions from an OpenAI-compatible HTTP SSE endpoint.
+type DeepSeekProvider struct {
+	BaseURL string
+	APIKey  string
+	Model   string
+	Client  *http.Client
+}
+
+func NewDeepSeekProvider(baseURL, apiKey, model string) *DeepSeekProvider {
+	if baseURL == "" {
+		baseURL = "https://api.deepseek.com"
+	}
+	if model == "" {
+		model = "deepseek-chat"
+	}
+	return &DeepSeekProvider{
+		BaseURL: strings.TrimRight(baseURL, "/"),
+		APIKey:  apiKey,
+		Model:   model,
+		Client:  &http.Client{},
+	}
+}
+
+func (p *DeepSeekProvider) Name() string { return "DeepSeek SSE" }
+
+func (p *DeepSeekProvider) StreamChat(ctx context.Context, req ChatRequest, onToken func(string)) error {
+	if p.APIKey == "" {
+		return errors.New("DeepSeek API Key 未配置，请在本地 config.local.yaml 中填写 ai.deepseek.api_key")
+	}
+
+	msgs := make([]ChatMessage, 0, len(req.Messages)+1)
+	if req.SystemPrompt != "" {
+		msgs = append(msgs, ChatMessage{Role: "system", Content: req.SystemPrompt})
+	}
+	msgs = append(msgs, req.Messages...)
+
+	temp := req.Temperature
+	if temp <= 0 {
+		temp = 0.4
+	}
+	payload := map[string]any{
+		"model":       p.Model,
+		"messages":    msgs,
+		"stream":      true,
+		"temperature": temp,
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+
+	endpoint := p.BaseURL + "/v1/chat/completions"
+	if strings.HasSuffix(p.BaseURL, "/v1") {
+		endpoint = p.BaseURL + "/chat/completions"
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "text/event-stream")
+	httpReq.Header.Set("Authorization", "Bearer "+p.APIKey)
+
+	client := p.Client
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return fmt.Errorf("deepseek status %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "[DONE]" {
+			break
+		}
+		var chunk struct {
+			Choices []struct {
+				Delta struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			continue
+		}
+		for _, ch := range chunk.Choices {
+			if ch.Delta.Content != "" && onToken != nil {
+				onToken(ch.Delta.Content)
+			}
+		}
+	}
+	return scanner.Err()
+}

@@ -1,0 +1,127 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  draft-release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Resolve and verify release version
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="$GITHUB_REF_NAME"
+          fi
+          VERSION="${TAG#v}"
+          JSON_VER="$(jq -r .version mygo.json)"
+          if [ "$VERSION" != "$JSON_VER" ]; then
+            echo "::error::Tag $TAG does not match mygo.json version $JSON_VER"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        run: |
+          python3 - "${{ steps.meta.outputs.version }}" > "$RUNNER_TEMP/notes.md" <<'PY'
+          import pathlib, re, sys
+          ver = sys.argv[1]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"^##\s+{re.escape(ver)}\s*\n(.*?)(?=^##\s+|\Z)", text, re.M | re.S)
+          body = m.group(1).strip() if m else f"GoWrite v{ver}"
+          print(body)
+          PY
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --draft --verify-tag \
+              --title "GoWrite $TAG" \
+              --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+
+  build:
+    needs: draft-release
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS, os: macos-latest, platform: "darwin/arm64,darwin/amd64" }
+          - { name: Windows, os: ubuntu-latest, platform: "windows/amd64" }
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Install NSIS for Windows installer
+        if: matrix.name == 'Windows'
+        run: sudo apt-get update && sudo apt-get install -y nsis
+
+      - name: Build installers with mygo
+        run: go tool mygo build -platform "${{ matrix.platform }}"
+
+      - name: Package artifacts & checksums
+        id: pkg
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          if [ "${{ matrix.name }}" = "macOS" ]; then
+            cp build/darwin-*/*.dmg release-assets/
+          else
+            find build/windows-* -maxdepth 2 -type f -name "*setup*.exe" -exec cp {} release-assets/ \;
+            if [ -f build/windows-amd64/GoWrite.exe ]; then
+              (cd build/windows-amd64 && zip -r ../../release-assets/gowrite-${{ needs.draft-release.outputs.version }}-windows-amd64-portable.zip GoWrite.exe)
+            fi
+          fi
+          (cd release-assets && sha256sum * > "SHA256SUMS-${{ matrix.name }}.txt")
+          ls -lh release-assets/
+
+      - name: Upload assets to draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ needs.draft-release.outputs.tag }}" release-assets/* \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+  publish:
+    needs: [draft-release, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release edit "${{ needs.draft-release.outputs.tag }}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft=false

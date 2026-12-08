@@ -1,0 +1,25 @@
+# 复制本文件为 config.local.yaml 后填写本地密钥。
+# config.local.yaml 已被 .gitignore 忽略，且不会参与 OSS 工作区同步。
+
+ai:
+  default_provider: "deepseek" # deepseek | agy
+  deepseek:
+    base_url: ""
+    api_key: ""
+    model: ""
+  agy_cli:
+    binary_path: "agy"
+    extra_args: []
+
+sync:
+  oss:
+    endpoint: ""
+    bucket: ""
+    region: ""
+    access_key_id: ""
+    access_key_secret: ""
+
+updater:
+  github_repo: "gzp233/goWrite"
+  auto_check_on_startup: true
+  auto_download: false

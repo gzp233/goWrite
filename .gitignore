@@ -1,0 +1,25 @@
+# Local ignored config & secrets
+config.local.yaml
+secrets.yaml
+*.local.yaml
+.env
+.env.*
+preview.html
+
+# Runtime cache & SQLite index
+.cache/
+*.db
+*.db-wal
+*.db-shm
+
+# Build artifacts & binaries
+dist/
+build/
+/goWrite
+*.exe
+*.app
+*.dmg
+
+# OS files
+.DS_Store
+Thumbs.db

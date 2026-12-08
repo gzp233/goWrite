@@ -1,0 +1,11 @@
+{
+  "name": "GoWrite",
+  "slug": "gowrite",
+  "identifier": "com.gzp233.gowrite",
+  "version": "0.1.0",
+  "publisher": "gzp233",
+  "license": "MIT",
+  "icon": "internal/assets/icon.png",
+  "main": "./cmd/app",
+  "out": "build"
+}

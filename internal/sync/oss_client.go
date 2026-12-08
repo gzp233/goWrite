@@ -1,0 +1,241 @@
+package sync
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"time"
+)
+
+type RemoteObject struct {
+	Key  string
+	ETag string
+	Size int64
+}
+
+// StorageClient abstracts object storage operations for OSS / S3 / R2.
+type StorageClient interface {
+	ListObjects(ctx context.Context, prefix string) ([]RemoteObject, error)
+	GetObject(ctx context.Context, key string) ([]byte, string, error)
+	PutObject(ctx context.Context, key string, data []byte) (string, error)
+	DeleteObject(ctx context.Context, key string) error
+}
+
+// S3Client implements AWS Signature V4 over REST for S3, Aliyun OSS (S3 endpoint), and Cloudflare R2.
+type S3Client struct {
+	Endpoint        string
+	Bucket          string
+	Region          string
+	AccessKeyID     string
+	AccessKeySecret string
+	HTTPClient      *http.Client
+	Now             func() time.Time
+}
+
+func NewS3Client(endpoint, bucket, region, ak, sk string) *S3Client {
+	if region == "" {
+		region = "auto"
+	}
+	return &S3Client{
+		Endpoint:        strings.TrimRight(endpoint, "/"),
+		Bucket:          bucket,
+		Region:          region,
+		AccessKeyID:     ak,
+		AccessKeySecret: sk,
+		HTTPClient:      &http.Client{Timeout: 20 * time.Second},
+		Now:             func() time.Time { return time.Now().UTC() },
+	}
+}
+
+func (c *S3Client) objectURL(key string, query url.Values) string {
+	esc := escapeS3Path(key)
+	base := fmt.Sprintf("%s/%s", c.Endpoint, c.Bucket)
+	if esc != "" {
+		base += "/" + esc
+	}
+	if len(query) > 0 {
+		return base + "?" + query.Encode()
+	}
+	return base
+}
+
+func escapeS3Path(key string) string {
+	if key == "" {
+		return ""
+	}
+	parts := strings.Split(strings.TrimLeft(key, "/"), "/")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+	}
+	return strings.Join(parts, "/")
+}
+
+func (c *S3Client) doSigned(ctx context.Context, method, key string, query url.Values, body []byte) (*http.Response, error) {
+	fullURL := c.objectURL(key, query)
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	now := c.Now().UTC()
+	amzDate := now.Format("20060102T150405Z")
+	dateStamp := now.Format("20060102")
+
+	sum := sha256.Sum256(body)
+	payloadHash := hex.EncodeToString(sum[:])
+
+	req.Header.Set("Host", req.URL.Host)
+	req.Header.Set("x-amz-date", amzDate)
+	req.Header.Set("x-amz-content-sha256", payloadHash)
+
+	canonicalURI := req.URL.EscapedPath()
+	if canonicalURI == "" {
+		canonicalURI = "/"
+	}
+	canonicalQuery := canonicalQueryString(query)
+	signedHeaders := "host;x-amz-content-sha256;x-amz-date"
+	canonicalHeaders := fmt.Sprintf("host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n", req.URL.Host, payloadHash, amzDate)
+	canonicalRequest := strings.Join([]string{
+		method, canonicalURI, canonicalQuery, canonicalHeaders, signedHeaders, payloadHash,
+	}, "\n")
+
+	crSum := sha256.Sum256([]byte(canonicalRequest))
+	scope := fmt.Sprintf("%s/%s/s3/aws4_request", dateStamp, c.Region)
+	stringToSign := strings.Join([]string{
+		"AWS4-HMAC-SHA256",
+		amzDate,
+		scope,
+		hex.EncodeToString(crSum[:]),
+	}, "\n")
+
+	kDate := hmacSHA256([]byte("AWS4"+c.AccessKeySecret), dateStamp)
+	kRegion := hmacSHA256(kDate, c.Region)
+	kService := hmacSHA256(kRegion, "s3")
+	kSigning := hmacSHA256(kService, "aws4_request")
+	sig := hex.EncodeToString(hmacSHA256(kSigning, stringToSign))
+
+	auth := fmt.Sprintf(
+		"AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
+		c.AccessKeyID, scope, signedHeaders, sig,
+	)
+	req.Header.Set("Authorization", auth)
+
+	client := c.HTTPClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	return client.Do(req)
+}
+
+func canonicalQueryString(q url.Values) string {
+	if len(q) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(q))
+	for k := range q {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var parts []string
+	for _, k := range keys {
+		vals := append([]string(nil), q[k]...)
+		sort.Strings(vals)
+		for _, v := range vals {
+			parts = append(parts, url.QueryEscape(k)+"="+url.QueryEscape(v))
+		}
+	}
+	return strings.Join(parts, "&")
+}
+
+func hmacSHA256(key []byte, data string) []byte {
+	m := hmac.New(sha256.New, key)
+	_, _ = m.Write([]byte(data))
+	return m.Sum(nil)
+}
+
+func (c *S3Client) ListObjects(ctx context.Context, prefix string) ([]RemoteObject, error) {
+	q := url.Values{}
+	q.Set("list-type", "2")
+	if prefix != "" {
+		q.Set("prefix", prefix)
+	}
+	resp, err := c.doSigned(ctx, http.MethodGet, "", q, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return nil, fmt.Errorf("s3 list status %d: %s", resp.StatusCode, string(b))
+	}
+	var parsed struct {
+		Contents []struct {
+			Key  string `xml:"Key"`
+			ETag string `xml:"ETag"`
+			Size int64  `xml:"Size"`
+		} `xml:"Contents"`
+	}
+	if err := xml.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return nil, err
+	}
+	out := make([]RemoteObject, 0, len(parsed.Contents))
+	for _, item := range parsed.Contents {
+		out = append(out, RemoteObject{
+			Key:  item.Key,
+			ETag: strings.Trim(item.ETag, `"`),
+			Size: item.Size,
+		})
+	}
+	return out, nil
+}
+
+func (c *S3Client) GetObject(ctx context.Context, key string) ([]byte, string, error) {
+	resp, err := c.doSigned(ctx, http.MethodGet, key, nil, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return nil, "", fmt.Errorf("s3 get %s status %d: %s", key, resp.StatusCode, string(b))
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, "", err
+	}
+	return data, strings.Trim(resp.Header.Get("ETag"), `"`), nil
+}
+
+func (c *S3Client) PutObject(ctx context.Context, key string, data []byte) (string, error) {
+	resp, err := c.doSigned(ctx, http.MethodPut, key, nil, data)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return "", fmt.Errorf("s3 put %s status %d: %s", key, resp.StatusCode, string(b))
+	}
+	return strings.Trim(resp.Header.Get("ETag"), `"`), nil
+}
+
+func (c *S3Client) DeleteObject(ctx context.Context, key string) error {
+	resp, err := c.doSigned(ctx, http.MethodDelete, key, nil, nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode != http.StatusNotFound {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("s3 delete %s status %d: %s", key, resp.StatusCode, string(b))
+	}
+	return nil
+}

@@ -1,0 +1,80 @@
+<p align="center">
+  <img src="internal/assets/icon.png" width="128" height="128" alt="GoWrite icon">
+</p>
+
+<h1 align="center">GoWrite</h1>
+
+<p align="center">一款轻量、本地优先的跨平台纯 Go 小说创作软件。</p>
+
+<p align="center"><img src="docs/screenshot.png" width="900" alt="GoWrite 写作工作台：左侧卷章目录、居中正文浮卡与右侧角色状态/伏笔联动卡片"></p>
+
+GoWrite 完全使用 Go 语言编写，基于 [MyGo](https://github.com/egoist/mygo) 纯 Go GPU 原生界面自绘（无 WebView、无 Electron、无 Node.js）。所有小说正文、角色档案、世界观设定、伏笔与时间线均以纯文本 Markdown + YAML 保存在本地目录中。
+
+> **当前状态：** 早期积极开发中。GoWrite 支持 macOS（Apple Silicon / Intel）与 Windows 10/11，可从 [Releases](https://github.com/gzp233/goWrite/releases) 下载安装包，或从源码构建运行；内置 GitHub Releases 自动检查与更新能力。
+
+## 核心特性
+
+- **Local-First 本地优先**：以 Markdown + YAML 作为唯一真相源，`.cache/index.db` 仅为可随时重建的本地 SQLite 缓存。
+- **分层卡片与双主题**：内置日间「暖灰卡纸（Warm Stone）」与夜间「暮夜浮卡（Dark Layered）」双主题，支持一键切换与「专注模式」。
+- **所见即所得写作体验**：基于 `mygo/ui/richtext` 渲染长篇单章，支持中文字体选择、字号切换（14–26 号字）、中文首行缩进两字符与双口径字数统计。
+- **不改 ID 的目录调序与历史副本**：通过 `book.yaml` 维护卷章顺序，右键章节支持「移动到第 X 章前 / 后」而不改动文件与稳定 ID；支持手动保存、关闭章节/窗口自动保存及可配置间隔（秒）的定时自动保存，仅正文发生变动时保留差异历史副本（默认上限 10 份）。
+- **多书管理与设定联动**：内置小说管理（新建小说、编辑作品信息、分卷管理、安全归档）、角色档案、世界观设定、伏笔追踪表与时间线视图；角色 `state_log` 按章节严格过滤，回头修改早期章节不误报未来状态冲突。
+- **非 RAG 精准上下文 AI 助手**：支持 DeepSeek HTTP SSE 与本地 `agy` CLI（`stdin` + `stream-json`）双引擎；按需手动触发选区/全章逻辑体检，自动拼装前 3 章摘要、截止当前章的角色状态、未回收伏笔规则与 `@` 显式引用，并提供红绿 Diff 审阅卡片。
+- **纯 Go 中文全文检索**：基于 `modernc.org/sqlite` FTS5 + 中文 Bigram 预分词，零 CGO 支持 2 字人名与关键词秒级检索（`⌘K`）。
+- **云端增量同步与防丢稿**：支持 S3 / 阿里云 OSS / Cloudflare R2 三方增量同步，双端冲突自动落盘 `.conflict-YYYYMMDD-HHMM` 冲突副本，绝不覆盖本地稿件。
+- **密钥隔离**：AI API Key 与 OSS 密钥仅通过应用内「系统配置」页面保存至系统用户配置目录（如 macOS `~/Library/Application Support/GoWrite/config.yaml`），不进入 Git 仓库或云同步工作区。
+
+## 环境要求
+
+- Go 1.27 或更高版本（纯 Go 构建，无需 C 编译器 / CGO）
+
+## 构建与运行
+
+```sh
+go run ./cmd/app                              # 从源码启动应用
+go tool mygo build                            # 打包当前平台安装包（输出至 build/）
+go test -race ./...                           # 运行全量单元测试与竞态检查
+```
+
+交叉打包其他平台（macOS `.app` / `.dmg` 与 Windows NSIS 安装包）：
+
+```sh
+go tool mygo build -platform darwin/arm64,darwin/amd64,windows/amd64
+```
+
+## 版本发布
+
+安装包由 GitHub Actions 自动构建并发布至 [GitHub Releases](https://github.com/gzp233/goWrite/releases)，同时包含 macOS（`arm64` / `amd64` `.dmg`）与 Windows（`amd64` 安装包与便携压缩包）：
+
+1. 在 `CHANGELOG.md` 的 `## Unreleased` 下补充本版本更新说明并提交。
+2. 运行 `./scripts/bump.sh <version>`（或 `patch` / `minor` / `major`），脚本会同步更新 `mygo.json`、`internal/updater/updater.go` 中的版本号与 `CHANGELOG.md`，并创建提交与 `v<version>` 标签。
+3. 推送 `main` 分支与标签（`git push origin main && git push origin v<version>`）后，[Release 工作流](.github/workflows/release.yml) 会自动编译打包 macOS 与 Windows 安装包、生成 SHA-256 校验文件并自动发布 Release。
+
+## 目录结构
+
+| 路径 | 说明 |
+|---|---|
+| `cmd/app/` | 应用入口、用户目录配置加载、窗口与系统图标初始化 |
+| `internal/assets/` | 嵌入应用图标资源（`icon.png`） |
+| `internal/config/` | 配置模型、用户配置目录自动读写与边界归一化 |
+| `internal/theme/` | Warm Stone / Dark Layered 配色 Token 与主题字体适配 |
+| `internal/model/` | Book、Chapter、Character（含 `state_log`）、Foreshadowing、Timeline 领域模型 |
+| `internal/store/` | Markdown + YAML 原子读写、差异历史副本、SQLite FTS5 中文 Bigram 索引、`fsnotify` 监听与导出 |
+| `internal/editor/` | `mygo/ui/richtext` 桥接与红绿 Diff 审阅状态机 |
+| `internal/ai/` | DeepSeek SSE、`agy` CLI 管道与非 RAG 上下文拼装器 |
+| `internal/sync/` | S3 / OSS / R2 SigV4 客户端与三方增量同步冲突保护引擎 |
+| `internal/updater/` | GitHub Releases 版本检查与校验下载 |
+| `internal/ui/` | 三栏分层卡片主界面、独立管理视图、系统配置页与弹窗 |
+
+## 许可证
+
+GoWrite 基于 [MIT License](LICENSE) 开源。
+
+本项目使用了以下开源组件：
+
+| 组件 | 说明 | 许可证 |
+|---|---|---|
+| [MyGo](https://github.com/egoist/mygo) | 纯 Go 跨平台 GPU 原生桌面 UI 框架 | [MIT](https://github.com/egoist/mygo/blob/main/LICENSE) |
+| [modernc.org/sqlite](https://gitlab.com/cznic/sqlite) | 纯 Go 无 CGO SQLite 引擎 | BSD-3-Clause |
+| [fsnotify](https://github.com/fsnotify/fsnotify) | 跨平台文件系统事件监听 | BSD-3-Clause |
+| [yaml.v3](https://gopkg.in/yaml.v3) | Go YAML 编解码库 | MIT / Apache-2.0 |

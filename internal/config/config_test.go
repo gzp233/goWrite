@@ -1,0 +1,100 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestLoadMissingReturnsDefaults(t *testing.T) {
+	cfg, err := Load(filepath.Join(t.TempDir(), "does-not-exist.yaml"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.AutoSaveIntervalSec != 30 {
+		t.Fatalf("expected 30s default interval, got %d", cfg.AutoSaveIntervalSec)
+	}
+	if cfg.MaxSnapshots != 10 {
+		t.Fatalf("expected 10 snapshots default, got %d", cfg.MaxSnapshots)
+	}
+	if cfg.Updater.GitHubRepo != "gzp233/goWrite" {
+		t.Fatalf("unexpected repo: %s", cfg.Updater.GitHubRepo)
+	}
+}
+
+func TestLoadAndNormalizeClampsBounds(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.local.yaml")
+	content := `
+save_mode: interval-and-close
+auto_save_interval_sec: 1
+max_snapshots: 5
+ai:
+  deepseek:
+    api_key: "sk-test-secret"
+sync:
+  oss:
+    access_key_id: "ak-test"
+    access_key_secret: "sk-oss-secret"
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.AutoSaveIntervalSec != 5 {
+		t.Fatalf("expected clamped min 5, got %d", cfg.AutoSaveIntervalSec)
+	}
+	if cfg.AI.DeepSeek.APIKey != "sk-test-secret" {
+		t.Fatalf("expected api key loaded from local file")
+	}
+
+	out := filepath.Join(dir, "prefs.yaml")
+	if err := cfg.SaveNonSecrets(out); err != nil {
+		t.Fatalf("SaveNonSecrets failed: %v", err)
+	}
+	saved, err := Load(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.AI.DeepSeek.APIKey != "" || saved.Sync.OSS.AccessKeyID != "" || saved.Sync.OSS.AccessKeySecret != "" {
+		t.Fatalf("secrets must never be written by SaveNonSecrets")
+	}
+}
+
+func TestLoadOrInitCreatesAndMigratesUserConfig(t *testing.T) {
+	dir := t.TempDir()
+	userPath := filepath.Join(dir, "GoWrite", "config.yaml")
+	legacyPath := filepath.Join(dir, "config.local.yaml")
+
+	// 1. Initializes defaults when neither exists
+	cfg1, err := LoadOrInit(userPath, legacyPath)
+	if err != nil {
+		t.Fatalf("LoadOrInit failed: %v", err)
+	}
+	if _, err := os.Stat(userPath); err != nil {
+		t.Fatalf("expected user config created at %s: %v", userPath, err)
+	}
+	if cfg1.AutoSaveIntervalSec != 30 {
+		t.Fatalf("unexpected interval: %d", cfg1.AutoSaveIntervalSec)
+	}
+
+	// 2. Migrates legacy config when userPath does not exist yet
+	userPath2 := filepath.Join(dir, "GoWrite2", "config.yaml")
+	if err := os.WriteFile(legacyPath, []byte("auto_save_interval_sec: 45\nai:\n  deepseek:\n    api_key: sk-migrated\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg2, err := LoadOrInit(userPath2, legacyPath)
+	if err != nil {
+		t.Fatalf("LoadOrInit migration failed: %v", err)
+	}
+	if cfg2.AutoSaveIntervalSec != 45 || cfg2.AI.DeepSeek.APIKey != "sk-migrated" {
+		t.Fatalf("expected migrated settings, got interval=%d key=%q", cfg2.AutoSaveIntervalSec, cfg2.AI.DeepSeek.APIKey)
+	}
+	reloaded, err := Load(userPath2)
+	if err != nil || reloaded.AI.DeepSeek.APIKey != "sk-migrated" {
+		t.Fatalf("expected persisted migrated key, got %+v err=%v", reloaded, err)
+	}
+}
