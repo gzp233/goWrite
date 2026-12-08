@@ -85,8 +85,15 @@ func FormatFrontmatter(meta any, body string) ([]byte, error) {
 	return []byte(b.String()), nil
 }
 
+// bootstrapMarker records that this workspace has been initialized once, so
+// deleting every book does not resurrect the sample novel on the next start.
+func (r *FSRepo) bootstrapMarker() string {
+	return filepath.Join(r.WorkspaceDir, ".cache", "bootstrapped")
+}
+
 // EnsureBootstrap initializes the workspace directory and seeds a sample book
-// if no books exist yet.
+// only on a brand-new workspace. Once the marker exists, an empty workspace is
+// a deliberate state (the user deleted all books) and is left untouched.
 func (r *FSRepo) EnsureBootstrap() error {
 	if err := os.MkdirAll(filepath.Join(r.WorkspaceDir, ".cache"), 0o755); err != nil {
 		return err
@@ -96,9 +103,16 @@ func (r *FSRepo) EnsureBootstrap() error {
 		return err
 	}
 	if len(books) > 0 {
+		_ = os.WriteFile(r.bootstrapMarker(), []byte("initialized\n"), 0o644)
 		return nil
 	}
-	return r.seedSampleBook()
+	if _, err := os.Stat(r.bootstrapMarker()); err == nil {
+		return nil
+	}
+	if err := r.seedSampleBook(); err != nil {
+		return err
+	}
+	return os.WriteFile(r.bootstrapMarker(), []byte("initialized\n"), 0o644)
 }
 
 func (r *FSRepo) ListBooks() ([]*model.Book, error) {
@@ -154,22 +168,37 @@ func (r *FSRepo) SaveBook(b *model.Book) error {
 	return r.WriteFileAtomic(filepath.Join(r.BookDir(b.DirName), "book.yaml"), data)
 }
 
+// LoadChapters reads every chapter file of a book and returns them in
+// book.yaml order. Files whose YAML frontmatter is unreadable are reported
+// through LoadChaptersReported so they do not vanish silently, and chapters
+// absent from book.yaml are appended in a stable file-name order instead of
+// map order (which used to shuffle them on every load).
 func (r *FSRepo) LoadChapters(b *model.Book) ([]*model.Chapter, error) {
+	chapters, _, err := r.LoadChaptersReported(b)
+	return chapters, err
+}
+
+// LoadChaptersReported is LoadChapters plus the list of chapter files that
+// could not be parsed, for surfacing a warning in the UI.
+func (r *FSRepo) LoadChaptersReported(b *model.Book) ([]*model.Chapter, []string, error) {
 	chDir := filepath.Join(r.BookDir(b.DirName), "chapters")
 	entries, err := os.ReadDir(chDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	byID := make(map[string]*model.Chapter)
+	var orphans []*model.Chapter
+	var broken []string
 	for _, ent := range entries {
 		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") || strings.Contains(ent.Name(), ".conflict-") {
 			continue
 		}
 		ch, err := r.loadChapterFile(filepath.Join(chDir, ent.Name()), ent.Name())
 		if err != nil {
+			broken = append(broken, ent.Name())
 			continue
 		}
 		byID[ch.ID] = ch
@@ -183,12 +212,17 @@ func (r *FSRepo) LoadChapters(b *model.Book) ([]*model.Chapter, error) {
 			seen[cid] = true
 		}
 	}
-	for cid, ch := range byID {
-		if !seen[cid] {
-			ordered = append(ordered, ch)
+	for _, ch := range byID {
+		if !seen[ch.ID] {
+			orphans = append(orphans, ch)
 		}
 	}
-	return ordered, nil
+	slices.SortFunc(orphans, func(x, y *model.Chapter) int {
+		return strings.Compare(x.FileName, y.FileName)
+	})
+	ordered = append(ordered, orphans...)
+	slices.Sort(broken)
+	return ordered, broken, nil
 }
 
 func (r *FSRepo) loadChapterFile(path, fileName string) (*model.Chapter, error) {
@@ -440,6 +474,40 @@ func (r *FSRepo) ArchiveBook(dirName string) error {
 	return os.Rename(src, dst)
 }
 
+// DeleteBook permanently removes a book directory, including its chapters,
+// wiki entries and timeline. Callers are responsible for clearing derived
+// caches such as the SQLite index and history snapshots.
+func (r *FSRepo) DeleteBook(dirName string) error {
+	if err := r.validDirName(dirName); err != nil {
+		return err
+	}
+	src := r.BookDir(dirName)
+	if _, err := os.Stat(src); err != nil {
+		return err
+	}
+	return os.RemoveAll(src)
+}
+
+// validDirName rejects names that could escape the workspace root, while still
+// allowing titles that merely contain dots ("第1卷..2").
+func (r *FSRepo) validDirName(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		return fmt.Errorf("非法的书目录名：%q", name)
+	}
+	root, err := filepath.Abs(r.WorkspaceDir)
+	if err != nil {
+		return err
+	}
+	full, err := filepath.Abs(filepath.Join(root, name))
+	if err != nil {
+		return err
+	}
+	if full != root && !strings.HasPrefix(full, root+string(filepath.Separator)) {
+		return fmt.Errorf("非法的书目录名：%q", name)
+	}
+	return nil
+}
+
 func sanitizeBookDirName(title string) string {
 	replacer := strings.NewReplacer("/", "_", "\\", "_", ":", "_", "*", "_", "?", "_", "\"", "_", "<", "_", ">", "_", "|", "_")
 	clean := strings.TrimSpace(replacer.Replace(title))
@@ -560,6 +628,33 @@ func (r *FSRepo) SaveForeshadowing(bookDir string, list []model.Foreshadowing) e
 	return r.WriteFileAtomic(filepath.Join(r.BookDir(bookDir), "wiki", "foreshadowing.yaml"), data)
 }
 
+// LoadConflictRules reads wiki/conflict_rules.yaml. A missing file means the
+// book has no custom rules, which is not an error.
+func (r *FSRepo) LoadConflictRules(bookDir string) ([]model.ConflictRule, error) {
+	path := filepath.Join(r.BookDir(bookDir), "wiki", "conflict_rules.yaml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var list []model.ConflictRule
+	if err := yaml.Unmarshal(data, &list); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+// SaveConflictRules writes wiki/conflict_rules.yaml.
+func (r *FSRepo) SaveConflictRules(bookDir string, list []model.ConflictRule) error {
+	data, err := yaml.Marshal(list)
+	if err != nil {
+		return err
+	}
+	return r.WriteFileAtomic(filepath.Join(r.BookDir(bookDir), "wiki", "conflict_rules.yaml"), data)
+}
+
 func (r *FSRepo) LoadTimeline(bookDir string) ([]model.TimelineEvent, error) {
 	path := filepath.Join(r.BookDir(bookDir), "timeline.yaml")
 	data, err := os.ReadFile(path)
@@ -670,6 +765,20 @@ func (r *FSRepo) seedSampleBook() error {
 			ID: "fs_001", Title: "断铁剑的魔力阻断", Status: model.ForeshadowProgressing,
 			PlantedChapter: "ch_012", RelatedChapters: []string{"ch_012", "ch_085"},
 			Rule: "彻底屏蔽神识与探查术，不可被法术察觉魔力",
+		},
+	}); err != nil {
+		return err
+	}
+	// The sample book ships its own consistency rules, so the checker has
+	// something to work with before the author writes any. StateContains must
+	// match the seeded state_log label verbatim.
+	if err := r.SaveConflictRules(book.DirName, []model.ConflictRule{
+		{
+			ID:            "rule_linyuan_finger",
+			Title:         "林渊左手缺食指",
+			StateContains: "失去食指",
+			TextContains:  "食指",
+			Message:       "林渊已在第40章断崖血战失去左手食指，正文再次描写食指动作与此冲突。",
 		},
 	}); err != nil {
 		return err

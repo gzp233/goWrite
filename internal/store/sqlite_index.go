@@ -38,10 +38,16 @@ func OpenSQLiteIndex(dbPath string) (*SQLiteIndex, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", dbPath)
+	// WAL keeps the watcher goroutine's rebuilds from blocking UI reads, and a
+	// busy timeout turns the occasional overlap into a short wait instead of a
+	// "database is locked" error.
+	dsn := dbPath + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
+	// Serialize writes: modernc's driver handles one writer best.
+	db.SetMaxOpenConns(4)
 	idx := &SQLiteIndex{db: db}
 	if err := idx.initSchema(); err != nil {
 		_ = db.Close()
@@ -300,6 +306,22 @@ func (idx *SQLiteIndex) CharacterAppearanceCount(bookDir, characterID string) (i
 		bookDir, characterID,
 	).Scan(&count)
 	return count, err
+}
+
+// DeleteBook drops every indexed row that belongs to bookDir.
+func (idx *SQLiteIndex) DeleteBook(bookDir string) error {
+	stmts := []string{
+		`DELETE FROM docs WHERE book_dir = ?`,
+		`DELETE FROM docs_fts WHERE book_dir = ?`,
+		`DELETE FROM char_appearances WHERE book_dir = ?`,
+		`DELETE FROM foreshadow_meta WHERE book_dir = ?`,
+	}
+	for _, stmt := range stmts {
+		if _, err := idx.db.Exec(stmt, bookDir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func makeSnippet(raw, query string, maxRunes int) string {

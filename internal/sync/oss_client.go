@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,6 +30,10 @@ type StorageClient interface {
 	PutObject(ctx context.Context, key string, data []byte) (string, error)
 	DeleteObject(ctx context.Context, key string) error
 }
+
+// ErrListingTruncated reports that a remote listing ended before every object
+// was read. Callers must treat it as "incomplete input", never as deletions.
+var ErrListingTruncated = errors.New("远端对象列表不完整（分页未读完），本轮同步已中止")
 
 // S3Client implements AWS Signature V4 over REST for S3, Aliyun OSS (S3 endpoint), and Cloudflare R2.
 type S3Client struct {
@@ -74,9 +79,29 @@ func escapeS3Path(key string) string {
 	}
 	parts := strings.Split(strings.TrimLeft(key, "/"), "/")
 	for i, p := range parts {
-		parts[i] = url.PathEscape(p)
+		parts[i] = awsURIEscape(p, false)
 	}
 	return strings.Join(parts, "/")
+}
+
+// awsURIEscape percent-encodes per AWS SigV4 rules: everything except the
+// unreserved set A-Z a-z 0-9 - _ . ~ is escaped. url.PathEscape leaves '+' and
+// '@' literal and url.QueryEscape turns a space into '+', both of which produce
+// a signature the service rejects for keys like "断剑+指痕.md".
+func awsURIEscape(s string, encodeSlash bool) string {
+	var b strings.Builder
+	for _, c := range []byte(s) {
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9',
+			c == '-', c == '_', c == '.', c == '~':
+			b.WriteByte(c)
+		case c == '/' && !encodeSlash:
+			b.WriteByte(c)
+		default:
+			fmt.Fprintf(&b, "%%%02X", c)
+		}
+	}
+	return b.String()
 }
 
 func (c *S3Client) doSigned(ctx context.Context, method, key string, query url.Values, body []byte) (*http.Response, error) {
@@ -149,7 +174,9 @@ func canonicalQueryString(q url.Values) string {
 		vals := append([]string(nil), q[k]...)
 		sort.Strings(vals)
 		for _, v := range vals {
-			parts = append(parts, url.QueryEscape(k)+"="+url.QueryEscape(v))
+			// SigV4 requires %20 for spaces and the unreserved set unescaped,
+			// which is neither QueryEscape's "+" nor PathEscape's rules.
+			parts = append(parts, awsURIEscape(k, true)+"="+awsURIEscape(v, true))
 		}
 	}
 	return strings.Join(parts, "&")
@@ -161,40 +188,62 @@ func hmacSHA256(key []byte, data string) []byte {
 	return m.Sum(nil)
 }
 
+// ListObjects lists every object under prefix, following S3/OSS continuation
+// tokens so a bucket larger than one page (1000 keys) is never mistaken for a
+// bucket with missing objects.
 func (c *S3Client) ListObjects(ctx context.Context, prefix string) ([]RemoteObject, error) {
-	q := url.Values{}
-	q.Set("list-type", "2")
-	if prefix != "" {
-		q.Set("prefix", prefix)
+	var out []RemoteObject
+	token := ""
+	for page := 0; page < 10000; page++ {
+		q := url.Values{}
+		q.Set("list-type", "2")
+		if prefix != "" {
+			q.Set("prefix", prefix)
+		}
+		if token != "" {
+			q.Set("continuation-token", token)
+		}
+		resp, err := c.doSigned(ctx, http.MethodGet, "", q, nil)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode >= 300 {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			resp.Body.Close()
+			return nil, fmt.Errorf("s3 list status %d: %s", resp.StatusCode, string(b))
+		}
+		var parsed listBucketResult
+		decodeErr := xml.NewDecoder(resp.Body).Decode(&parsed)
+		resp.Body.Close()
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		for _, item := range parsed.Contents {
+			out = append(out, RemoteObject{
+				Key:  item.Key,
+				ETag: strings.Trim(item.ETag, `"`),
+				Size: item.Size,
+			})
+		}
+		if !parsed.IsTruncated {
+			return out, nil
+		}
+		if parsed.NextContinuationToken == "" {
+			return nil, ErrListingTruncated
+		}
+		token = parsed.NextContinuationToken
 	}
-	resp, err := c.doSigned(ctx, http.MethodGet, "", q, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, fmt.Errorf("s3 list status %d: %s", resp.StatusCode, string(b))
-	}
-	var parsed struct {
-		Contents []struct {
-			Key  string `xml:"Key"`
-			ETag string `xml:"ETag"`
-			Size int64  `xml:"Size"`
-		} `xml:"Contents"`
-	}
-	if err := xml.NewDecoder(resp.Body).Decode(&parsed); err != nil {
-		return nil, err
-	}
-	out := make([]RemoteObject, 0, len(parsed.Contents))
-	for _, item := range parsed.Contents {
-		out = append(out, RemoteObject{
-			Key:  item.Key,
-			ETag: strings.Trim(item.ETag, `"`),
-			Size: item.Size,
-		})
-	}
-	return out, nil
+	return nil, ErrListingTruncated
+}
+
+type listBucketResult struct {
+	Contents []struct {
+		Key  string `xml:"Key"`
+		ETag string `xml:"ETag"`
+		Size int64  `xml:"Size"`
+	} `xml:"Contents"`
+	IsTruncated           bool   `xml:"IsTruncated"`
+	NextContinuationToken string `xml:"NextContinuationToken"`
 }
 
 func (c *S3Client) GetObject(ctx context.Context, key string) ([]byte, string, error) {

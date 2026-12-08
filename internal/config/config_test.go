@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -96,5 +97,30 @@ func TestLoadOrInitCreatesAndMigratesUserConfig(t *testing.T) {
 	reloaded, err := Load(userPath2)
 	if err != nil || reloaded.AI.DeepSeek.APIKey != "sk-migrated" {
 		t.Fatalf("expected persisted migrated key, got %+v err=%v", reloaded, err)
+	}
+}
+
+func TestSaveNonSecretsStripsEveryCredential(t *testing.T) {
+	cfg := Default()
+	cfg.AI.DeepSeek.APIKey = "sk-secret"
+	cfg.Sync.OSS.AccessKeyID = "AKID-SECRET"
+	cfg.Sync.OSS.AccessKeySecret = "OSS-SECRET"
+
+	out := filepath.Join(t.TempDir(), "config.export.yaml")
+	if err := cfg.SaveNonSecrets(out); err != nil {
+		t.Fatalf("SaveNonSecrets: %v", err)
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"sk-secret", "AKID-SECRET", "OSS-SECRET"} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("secret %q leaked into the exported template:\n%s", secret, raw)
+		}
+	}
+	// Non-secret settings must survive so the template is still useful.
+	if !strings.Contains(string(raw), "deepseek-chat") {
+		t.Fatalf("non-secret model name should be preserved:\n%s", raw)
 	}
 }

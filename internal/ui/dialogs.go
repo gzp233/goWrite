@@ -122,7 +122,7 @@ func (a *App) historyDialog() {
 						m.Text("请选择左侧历史副本查看差异").Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
 						return
 					}
-					segs := editor.ComputeRuneDiff(a.Bridge.Markdown(), selected)
+					segs := a.historyDiff(sid, a.Bridge.Markdown(), selected)
 					spans := make([]m.Span, 0, len(segs))
 					for _, seg := range segs {
 						st := s.Attr{}
@@ -163,7 +163,7 @@ func (a *App) conflictDialog() {
 				for _, c := range cs {
 					m.Column().Style(s.Padding(10), s.Background(a.colors.BgBase), s.Radius(6), s.Gap(4)).Children(func() {
 						m.Text("原文件：" + c.OriginalPath).Style(s.FontWeight(s.Semibold))
-						m.Text("冲突副本：" + c.ConflictPath).Style(s.FontSize(12), s.TextColor(a.colors.AccentWarning))
+						m.Text("冲突副本："+c.ConflictPath).Style(s.FontSize(12), s.TextColor(a.colors.AccentWarning))
 					})
 				}
 			})
@@ -257,6 +257,57 @@ func (a *App) editBookDialog() {
 		m.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
 			m.Button("取消").OnClick(func() { a.EditBookOpen.Set(false) })
 			m.PrimaryButton("保存修改").OnClick(func() { a.SaveEditedBook() })
+		})
+	})
+}
+
+func (a *App) deleteBookDialog() {
+	m.Dialog(a.DeleteBookOpen, func(panel m.Element) {
+		panel.Style(a.dialogPanelStyle(520))
+		m.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+			m.Text("删除小说").Style(s.FontWeight(s.Bold), s.FontSize(15), s.TextColor(a.colors.AccentWarning), s.Grow(1))
+			m.Button("取消").OnClick(func() { a.DeleteBookOpen.Set(false) })
+		})
+		m.Text(func() string {
+			return fmt.Sprintf("即将删除《%s》，此操作不可撤销。", a.DeleteBookName.Get())
+		}).Style(s.FontSize(14), s.FontWeight(s.Semibold))
+		m.Column().Style(s.Width(s.Fill), s.Padding(10), s.Gap(4), s.Background(a.colors.BgBase), s.Radius(6)).Children(func() {
+			m.Text("将一并清除：").Style(s.FontSize(12), s.FontWeight(s.Bold), s.TextColor(a.colors.TextSecondary))
+			for _, line := range []string{
+				"· 全部章节 Markdown 文件与卷章结构（book.yaml）",
+				"· 角色档案、世界观设定、伏笔与时间线",
+				"· 本章历史副本与全文检索索引中该书的记录",
+			} {
+				m.Text(line).Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
+			}
+			m.Text("如需保留，请先改用「归档移除」，稿件会移动到工作区 .trash 目录。").Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
+		})
+		m.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
+			m.Button("取消").OnClick(func() { a.DeleteBookOpen.Set(false) })
+			m.PrimaryButton("确认彻底删除").OnClick(func() { a.DeleteBookPermanently(a.DeleteBookDir.Peek()) })
+		})
+	})
+}
+
+// unsavedChangesDialog guards navigation away from unsaved text in
+// manual-only save mode.
+func (a *App) unsavedChangesDialog() {
+	m.Dialog(a.UnsavedOpen, func(panel m.Element) {
+		panel.Style(a.dialogPanelStyle(480))
+		m.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+			m.Text("有未保存的修改").Style(s.FontWeight(s.Bold), s.FontSize(15), s.Grow(1))
+			m.Button("取消").OnClick(func() { a.ResolveUnsaved("cancel") })
+		})
+		m.Text(func() string {
+			name := "当前章节"
+			if ch := a.currentChapter(); ch != nil && ch.Title != "" {
+				name = "《" + ch.Title + "》"
+			}
+			return fmt.Sprintf("%s的正文已修改但尚未保存。切换会丢失这些修改。", name)
+		}).Style(s.FontSize(13), s.TextColor(a.colors.TextSecondary))
+		m.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
+			m.Button("放弃修改").OnClick(func() { a.ResolveUnsaved("discard") })
+			m.PrimaryButton("保存并继续").OnClick(func() { a.ResolveUnsaved("save") })
 		})
 	})
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -24,6 +25,10 @@ type ReleaseInfo struct {
 	AssetName    string
 	DownloadURL  string
 	SHA256       string
+	// ChecksumURLs point at the release's SHA256SUMS-*.txt assets. The
+	// download path fetches them to learn the expected hash when it is not
+	// already known, instead of silently skipping verification.
+	ChecksumURLs []string
 	PublishedAt  string
 }
 
@@ -98,7 +103,76 @@ func (u *Updater) Check(ctx context.Context, currentVersion string) (*ReleaseInf
 		PublishedAt:  rel.PublishedAt,
 	}
 	info.AssetName, info.DownloadURL = matchPlatformAsset(rel.Assets, u.GOOS, u.GOARCH)
+	for _, a := range rel.Assets {
+		lower := strings.ToLower(a.Name)
+		if strings.HasPrefix(lower, "sha256sums") && strings.HasSuffix(lower, ".txt") {
+			info.ChecksumURLs = append(info.ChecksumURLs, a.BrowserDownloadURL)
+		}
+	}
 	return info, true, nil
+}
+
+// resolveExpectedSHA256 returns the hash for info.AssetName, reading the
+// release's SHA256SUMS assets when the hash is not already known. Verification
+// is mandatory: an unverifiable download is refused rather than installed.
+func (u *Updater) resolveExpectedSHA256(ctx context.Context, info *ReleaseInfo) (string, error) {
+	if info.SHA256 != "" {
+		return strings.ToLower(info.SHA256), nil
+	}
+	client := u.Client
+	if client == nil {
+		client = http.DefaultClient
+	}
+	var lastErr error
+	for _, sumURL := range info.ChecksumURLs {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, sumURL, nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if resp.StatusCode >= 300 {
+			lastErr = fmt.Errorf("checksum %s status %d", sumURL, resp.StatusCode)
+			continue
+		}
+		if hash := parseChecksumFile(string(body), info.AssetName); hash != "" {
+			info.SHA256 = hash
+			return hash, nil
+		}
+		lastErr = fmt.Errorf("校验文件中没有 %s", info.AssetName)
+	}
+	if lastErr == nil {
+		lastErr = errors.New("发布中缺少 SHA256SUMS 校验文件")
+	}
+	return "", fmt.Errorf("无法验证更新包完整性，已拒绝下载：%w", lastErr)
+}
+
+// parseChecksumFile finds the hash of fileName in `sha256sum` output
+// ("<hex>  <name>" per line).
+func parseChecksumFile(body, fileName string) string {
+	for _, line := range strings.Split(body, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 2 {
+			continue
+		}
+		name := strings.TrimPrefix(fields[1], "*")
+		if name == fileName || filepath.Base(name) == filepath.Base(fileName) {
+			if len(fields[0]) == 64 {
+				return strings.ToLower(fields[0])
+			}
+		}
+	}
+	return ""
 }
 
 func matchPlatformAsset(assets []struct {
@@ -143,10 +217,16 @@ func matchPlatformAsset(assets []struct {
 	return bestName, bestURL
 }
 
-// DownloadToStaging downloads the release asset, optionally verifies SHA-256, and writes it atomically.
+// DownloadToStaging downloads the release asset, verifies its SHA-256 against
+// the release checksums, and writes it atomically. A download that cannot be
+// verified is deleted and refused.
 func (u *Updater) DownloadToStaging(ctx context.Context, info *ReleaseInfo, stagingDir string) (string, error) {
 	if info == nil || info.DownloadURL == "" {
 		return "", fmt.Errorf("no matching release asset for %s-%s", u.GOOS, u.GOARCH)
+	}
+	expected, err := u.resolveExpectedSHA256(ctx, info)
+	if err != nil {
+		return "", err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.DownloadURL, nil)
 	if err != nil {
@@ -168,7 +248,7 @@ func (u *Updater) DownloadToStaging(ctx context.Context, info *ReleaseInfo, stag
 	if err := os.MkdirAll(stagingDir, 0o755); err != nil {
 		return "", err
 	}
-	dest := filepath.Join(stagingDir, info.AssetName)
+	dest := filepath.Join(stagingDir, filepath.Base(info.AssetName))
 	tmp := dest + ".tmp"
 	f, err := os.Create(tmp)
 	if err != nil {
@@ -185,9 +265,9 @@ func (u *Updater) DownloadToStaging(ctx context.Context, info *ReleaseInfo, stag
 		return "", err
 	}
 	gotHash := hex.EncodeToString(h.Sum(nil))
-	if info.SHA256 != "" && !strings.EqualFold(gotHash, info.SHA256) {
+	if !strings.EqualFold(gotHash, expected) {
 		_ = os.Remove(tmp)
-		return "", fmt.Errorf("sha256 mismatch: got %s want %s", gotHash, info.SHA256)
+		return "", fmt.Errorf("sha256 mismatch: got %s want %s", gotHash, expected)
 	}
 	if err := os.Rename(tmp, dest); err != nil {
 		return "", err

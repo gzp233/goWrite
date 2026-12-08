@@ -23,7 +23,7 @@ func TestComputeRuneDiffAndAccept(t *testing.T) {
 
 	sess := NewReviewSession("逻辑冲突", "DeepSeek", []string{"@林渊"}, 0, 0, target)
 	sess.SetProposal([]ConflictItem{{Evidence: "ch_040", Message: "左手缺食指"}}, proposed)
-	updated, ok := sess.Accept(orig)
+	updated, ok := sess.AcceptText(orig)
 	if !ok {
 		t.Fatalf("expected Accept to succeed")
 	}
@@ -32,6 +32,33 @@ func TestComputeRuneDiffAndAccept(t *testing.T) {
 	}
 	if sess.State != ReviewAccepted {
 		t.Fatalf("expected ReviewAccepted state")
+	}
+}
+
+func TestReviewSessionSelectionUsesPlainTextOffsets(t *testing.T) {
+	// A selection that contains Markdown formatting: the offsets the editor
+	// reports are plain-text runes, so resolve must work on plain text too.
+	b := NewBridge("第一段落有**加粗**文字。\n\n第二段落在这里。", true, 17)
+	plain := b.PlainText()
+	sess := NewReviewSession("检查", "p", nil, 0, len([]rune(plain)), plain)
+	sess.SetProposal(nil, "改写后的整章文本。")
+
+	start, end, ok := sess.Resolve(plain)
+	if !ok || start != 0 || end != len([]rune(plain)) {
+		t.Fatalf("expected full plain-text range, got start=%d end=%d ok=%v", start, end, ok)
+	}
+	if !b.ReplaceRuneRange(start, end, sess.ProposedText) {
+		t.Fatalf("expected ReplaceRuneRange to succeed")
+	}
+	if got := b.PlainText(); got != "改写后的整章文本。" {
+		t.Fatalf("unexpected document after replace: %q", got)
+	}
+
+	// A proposal goes stale once the text changes underneath it.
+	stale := NewReviewSession("检查", "p", nil, 0, 3, "第一段")
+	stale.SetProposal(nil, "新开头")
+	if _, _, ok := stale.Resolve("别的正文"); ok {
+		t.Fatalf("expected stale selection to be rejected")
 	}
 }
 

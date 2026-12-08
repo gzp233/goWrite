@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gzp233/goWrite/internal/model"
 )
@@ -45,6 +46,61 @@ func TestDeepSeekProviderSSEStream(t *testing.T) {
 	}
 	if out.String() != "左手缺食指" {
 		t.Fatalf("unexpected stream output: %q", out.String())
+	}
+}
+
+func TestProviderCallTimesOut(t *testing.T) {
+	// A server that accepts the request and then never answers: without the
+	// context deadline this blocks for the lifetime of the process.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	p := NewDeepSeekProvider(srv.URL, "sk-test", "deepseek-chat")
+	start := time.Now()
+	err := p.StreamChat(context.Background(), ChatRequest{
+		Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+		Timeout:  150 * time.Millisecond,
+	}, func(string) {})
+	if err == nil {
+		t.Fatalf("expected a timeout error")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("call took %s, the deadline did not apply", elapsed)
+	}
+}
+
+func TestProviderCallCancellable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	p := NewDeepSeekProvider(srv.URL, "sk-test", "deepseek-chat")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- p.StreamChat(ctx, ChatRequest{
+			Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+			Timeout:  30 * time.Second,
+		}, func(string) {})
+	}()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatalf("expected cancellation error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("cancelled call did not return")
 	}
 }
 

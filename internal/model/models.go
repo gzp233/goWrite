@@ -103,7 +103,7 @@ type TimelineEvent struct {
 	Characters []string `yaml:"characters,omitempty"`
 }
 
-// Snapshot represents a per-chapter diff-only history copy stored under .cache/snapshots/.
+// Snapshot represents a per-chapter history copy stored under .cache/snapshots/.
 type Snapshot struct {
 	ID        string `json:"id"`
 	ChapterID string `json:"chapter_id"`

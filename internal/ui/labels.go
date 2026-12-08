@@ -1,10 +1,23 @@
 package ui
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 
 	"github.com/gzp233/goWrite/internal/config"
 )
+
+// shortID returns a 6-hex-char random suffix. Entry IDs must not be derived
+// from slice lengths: creating one, deleting it, and creating another would
+// reuse the ID and overwrite the earlier file.
+func shortID() string {
+	var b [3]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%06d", 0)
+	}
+	return hex.EncodeToString(b[:])
+}
 
 const (
 	SaveLabelManualAndClose   = "手动保存 + 关闭章节/软件时自动保存"

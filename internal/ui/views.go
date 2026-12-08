@@ -47,7 +47,7 @@ func (a *App) standaloneShell(title, subtitle string, action func(), body func()
 func (a *App) booksView() {
 	a.standaloneShell(
 		"小说管理",
-		"管理本地工作区内的所有小说项目，支持新建小说、修改作品信息、新增分卷及安全归档",
+		"管理本地工作区内的所有小说项目，支持新建小说、修改作品信息、新增分卷、安全归档与彻底删除",
 		func() {
 			m.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 				m.Button("← 返回写作").OnClick(func() { a.ActiveView.Set(ViewEditor) })
@@ -55,6 +55,16 @@ func (a *App) booksView() {
 			})
 		},
 		func() {
+			// Empty workspace: deleting the last novel leaves this state instead
+			// of resurrecting the bundled sample book.
+			m.Show(func() bool { return !a.HasBooks.Get() }, func() {
+				m.Column().Style(a.cardStyle(), s.Background(a.colors.BgBase), s.Gap(8)).Children(func() {
+					m.Text("工作区还没有小说").Style(s.FontWeight(s.Bold), s.FontSize(15))
+					m.Text("点击右上角「＋ 新建小说」开始创作。也可以把已有的 Markdown 书目录放进工作区，重启后会自动识别。").Style(
+						s.FontSize(13), s.TextColor(a.colors.TextSecondary),
+					)
+				})
+			})
 			// Existing novels list shown directly at the top
 			m.Dynamic(func() {
 				curDir := a.CurrentBookDir.Get()
@@ -62,11 +72,9 @@ func (a *App) booksView() {
 					for _, book := range a.Books.Get() {
 						bRef := book
 						isCur := bRef.DirName == curDir
-						chs, _ := a.Repo.LoadChapters(bRef)
-						totalWords := 0
-						for _, ch := range chs {
-							totalWords += ch.WordCount
-						}
+						stats := a.bookStat(bRef.DirName)
+						totalWords := stats.TotalWords
+						chapterCount := stats.Chapters
 						m.Column().Style(
 							a.cardStyle(),
 							s.Background(a.colors.BgBase),
@@ -77,7 +85,7 @@ func (a *App) booksView() {
 								if isCur {
 									m.Badge("当前打开")
 								}
-								m.Badge(fmt.Sprintf("%d 卷 · %d 章", len(bRef.Volumes), len(chs)))
+								m.Badge(fmt.Sprintf("%d 卷 · %d 章", len(bRef.Volumes), chapterCount))
 							})
 							if bRef.Description != "" {
 								m.Text(bRef.Description).Style(s.FontSize(13), s.TextColor(a.colors.TextSecondary))
@@ -94,9 +102,12 @@ func (a *App) booksView() {
 							m.Row().Style(s.Width(s.Fill), s.Gap(8), s.Justify(s.End)).Children(func() {
 								m.Button("编辑信息").OnClick(func() { a.OpenEditBookDialog(bRef) })
 								m.Button("归档移除").OnClick(func() { a.ArchiveBookByDir(bRef.DirName) })
+								m.Button("删除").OnClick(func() { a.OpenDeleteBookDialog(bRef) }).Style(
+									s.TextColor(a.colors.AccentWarning),
+								)
 								if !isCur {
 									m.PrimaryButton("打开写作").OnClick(func() {
-										_ = a.loadBook(bRef.DirName)
+										a.OpenBook(bRef.DirName)
 										a.ActiveView.Set(ViewEditor)
 									})
 								} else {
@@ -123,7 +134,7 @@ func (a *App) charactersView() {
 					return
 				}
 				chars := slices.Clone(a.Characters.Peek())
-				id := fmt.Sprintf("char_%d", len(chars)+1)
+				id := "char_" + shortID()
 				seq := len(book.OrderedChapterIDs())
 				chID := ""
 				if ch != nil {
@@ -164,7 +175,7 @@ func (a *App) charactersView() {
 								m.Badge(charRef.Realm)
 							})
 							if len(charRef.Weapons) > 0 {
-								m.Text("随身器物：" + strings.Join(charRef.Weapons, "、")).Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
+								m.Text("随身器物："+strings.Join(charRef.Weapons, "、")).Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
 							}
 							for _, st := range charRef.StateLog {
 								isFuture := curOrd > 0 && order[st.ChapterID] > curOrd
@@ -215,7 +226,7 @@ func (a *App) worldView() {
 					return
 				}
 				list := slices.Clone(a.WorldEntries.Peek())
-				id := fmt.Sprintf("world_%d", len(list)+1)
+				id := "world_" + shortID()
 				w := &model.WorldEntry{
 					ID:       id,
 					FileName: id + ".md",
@@ -264,7 +275,7 @@ func (a *App) foreshadowingView() {
 					if ch != nil {
 						chID = ch.ID
 					}
-					id := fmt.Sprintf("fs_%03d", len(list)+1)
+					id := "fs_" + shortID()
 					list = append(list, model.Foreshadowing{
 						ID:              id,
 						Title:           "新埋设伏笔 " + id,
@@ -349,7 +360,7 @@ func (a *App) timelineView() {
 									m.Badge(evCopy.Anchor)
 									m.Text(evCopy.Event).Style(s.FontWeight(s.Semibold))
 								})
-								m.Text("关联章节：" + a.chapterDisplayNum(evCopy.ChapterID)).Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
+								m.Text("关联章节："+a.chapterDisplayNum(evCopy.ChapterID)).Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
 							})
 							m.Button("跳转正文 →").OnClick(func() {
 								a.selectChapter(evCopy.ChapterID, true)
@@ -521,7 +532,11 @@ func (a *App) settingsView() {
 						m.PrimaryButton("下载更新").OnClick(func() { a.DownloadUpdate(a.LatestRelease.Peek()) })
 					})
 				})
-				m.Text("当前配置文件存储位置：" + a.CfgPath).Style(s.FontSize(11), s.TextColor(a.colors.TextSecondary))
+				m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+					m.Text("导出脱敏配置模板（不含 API Key 与存储密钥）").Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary), s.Grow(1))
+					m.Button("导出配置模板").OnClick(func() { a.ExportConfigTemplate() })
+				})
+				m.Text("当前配置文件存储位置："+a.CfgPath).Style(s.FontSize(11), s.TextColor(a.colors.TextSecondary))
 			})
 		},
 	)

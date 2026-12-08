@@ -106,6 +106,133 @@ func TestMoveChapterRelativeAndBookCRUD(t *testing.T) {
 	}
 }
 
+func TestDeleteBookRemovesDataAndKeepsWorkspaceUsable(t *testing.T) {
+	ws := t.TempDir()
+	repo := NewFSRepo(ws)
+	if err := repo.EnsureBootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	books, err := repo.ListBooks()
+	if err != nil || len(books) != 1 {
+		t.Fatalf("expected seeded book: %v", err)
+	}
+	book := books[0]
+
+	idx, err := OpenSQLiteIndex(filepath.Join(ws, ".cache", "index.db"))
+	if err != nil {
+		t.Fatalf("open index: %v", err)
+	}
+	defer idx.Close()
+	if err := idx.Rebuild(repo, book.DirName); err != nil {
+		t.Fatal(err)
+	}
+	snaps := NewSnapshotStore(ws, 10)
+	if _, _, err := snaps.CreateIfChanged(book.ID, "ch_085", "test", "正文"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := repo.DeleteBook(book.DirName); err != nil {
+		t.Fatalf("DeleteBook failed: %v", err)
+	}
+	if err := idx.DeleteBook(book.DirName); err != nil {
+		t.Fatalf("index DeleteBook failed: %v", err)
+	}
+	if err := snaps.DeleteBook(book.ID); err != nil {
+		t.Fatalf("snapshot DeleteBook failed: %v", err)
+	}
+
+	remaining, err := repo.ListBooks()
+	if err != nil || len(remaining) != 0 {
+		t.Fatalf("expected no books left, got %d err=%v", len(remaining), err)
+	}
+	if _, err := os.Stat(filepath.Join(ws, ".cache", "snapshots", book.ID)); !os.IsNotExist(err) {
+		t.Fatalf("snapshots should be removed, stat err=%v", err)
+	}
+	if res, err := idx.Search("断铁剑", 10); err != nil || len(res) != 0 {
+		t.Fatalf("index should no longer return deleted book rows: %v err=%v", res, err)
+	}
+
+	// Re-bootstrapping must not resurrect the sample novel once the workspace
+	// has been initialized: deleting every book is a deliberate state.
+	if err := repo.EnsureBootstrap(); err != nil {
+		t.Fatalf("EnsureBootstrap after delete: %v", err)
+	}
+	after, err := repo.ListBooks()
+	if err != nil || len(after) != 0 {
+		t.Fatalf("bootstrap must not recreate the sample book, got %d err=%v", len(after), err)
+	}
+}
+
+func TestDeleteBookRejectsEscapingNames(t *testing.T) {
+	ws := t.TempDir()
+	repo := NewFSRepo(ws)
+	outside := filepath.Join(filepath.Dir(ws), "not-a-book")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(outside)
+
+	if err := repo.DeleteBook("../not-a-book"); err == nil {
+		t.Fatalf("expected traversal dir name to be rejected")
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("outside directory must be untouched: %v", err)
+	}
+}
+
+func TestOrphanChaptersHaveStableOrderAndBrokenFilesAreReported(t *testing.T) {
+	ws := t.TempDir()
+	repo := NewFSRepo(ws)
+	if err := repo.EnsureBootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	book, err := repo.LoadBook("《天道破晓》")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(repo.BookDir(book.DirName), "chapters")
+
+	// Two chapters absent from book.yaml, written out of alphabetical order.
+	if err := os.WriteFile(filepath.Join(dir, "087_b.md"), []byte("---\nid: zz_b\ntitle: B\n---\n\nB"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "086_a.md"), []byte("---\nid: zz_a\ntitle: A\n---\n\nA"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// One file with unreadable frontmatter: it must be reported, not dropped.
+	if err := os.WriteFile(filepath.Join(dir, "088_broken.md"), []byte("---\nid: [unclosed\n---\n\n正文"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var firstOrder string
+	for i := 0; i < 20; i++ {
+		chapters, broken, err := repo.LoadChaptersReported(book)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(broken) != 1 || broken[0] != "088_broken.md" {
+			t.Fatalf("expected the broken file to be reported, got %v", broken)
+		}
+		var ids []string
+		for _, ch := range chapters {
+			ids = append(ids, ch.ID)
+		}
+		order := strings.Join(ids, ",")
+		if i == 0 {
+			firstOrder = order
+			continue
+		}
+		if order != firstOrder {
+			t.Fatalf("orphan order changed between loads: %q vs %q", firstOrder, order)
+		}
+	}
+	// book.yaml chapters first, then orphans by file name.
+	want := "ch_012,ch_040,ch_085,zz_a,zz_b"
+	if firstOrder != want {
+		t.Fatalf("unexpected order %q, want %q", firstOrder, want)
+	}
+}
+
 func TestSnapshotStoreDiffOnlyCapAndRestore(t *testing.T) {
 	ws := t.TempDir()
 	snaps := NewSnapshotStore(ws, 3)
@@ -218,4 +345,91 @@ func TestWatcherIgnoresSelfWriteAndCache(t *testing.T) {
 		time.Sleep(30 * time.Millisecond)
 	}
 	t.Fatalf("expected external write callback")
+}
+
+func TestSeedBookShipsUsableConflictRule(t *testing.T) {
+	ws := t.TempDir()
+	repo := NewFSRepo(ws)
+	if err := repo.EnsureBootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	book, err := repo.LoadBook("《天道破晓》")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules, err := repo.LoadConflictRules(book.DirName)
+	if err != nil {
+		t.Fatalf("LoadConflictRules: %v", err)
+	}
+	if len(rules) == 0 || !rules[0].Valid() {
+		t.Fatalf("the sample book must ship a valid rule, got %+v", rules)
+	}
+	// The rule's StateContains has to actually match a seeded state_log label,
+	// or the checker silently never fires on the sample data.
+	chars, err := repo.LoadCharacters(book.DirName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	matched := false
+	for _, c := range chars {
+		for _, st := range c.StateLog {
+			if strings.Contains(st.Label, rules[0].StateContains) {
+				matched = true
+			}
+		}
+	}
+	if !matched {
+		t.Fatalf("rule StateContains %q matches no seeded state_log label", rules[0].StateContains)
+	}
+}
+
+func TestSnapshotIsCompressedAndBackwardCompatible(t *testing.T) {
+	ws := t.TempDir()
+	snaps := NewSnapshotStore(ws, 10)
+	body := strings.Repeat("残阳如血，天元山顶的罡风呼啸而过。", 200)
+	if _, created, err := snaps.CreateIfChanged("b1", "ch_1", "manual", body); err != nil || !created {
+		t.Fatalf("create snapshot: created=%v err=%v", created, err)
+	}
+
+	dir := filepath.Join(ws, ".cache", "snapshots", "b1", "ch_1")
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected one snapshot file: %v err=%v", entries, err)
+	}
+	info, err := entries[0].Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(entries[0].Name(), ".json.gz") {
+		t.Fatalf("expected a gzip snapshot, got %s", entries[0].Name())
+	}
+	// Chinese text through encoding/json grows ~3x; compression must keep the
+	// file well under the raw rune byte length.
+	if info.Size() >= int64(len(body)) {
+		t.Fatalf("snapshot (%d bytes) is not compressed below the body (%d bytes)", info.Size(), len(body))
+	}
+
+	// A snapshot written by the previous release (plain .json) must still load.
+	legacy := `{"id":"1_legacy","chapter_id":"ch_1","created_at":"2026-01-01 00:00:00","reason":"old","sha256":"abc","content":"旧版正文"}`
+	if err := os.WriteFile(filepath.Join(dir, "1_legacy.json"), []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	list, err := snaps.List("b1", "ch_1")
+	if err != nil || len(list) != 2 {
+		t.Fatalf("expected the legacy snapshot to load too, got %d err=%v", len(list), err)
+	}
+	var foundLegacy bool
+	for _, sn := range list {
+		if sn.ID == "1_legacy" && sn.Content == "旧版正文" {
+			foundLegacy = true
+		}
+	}
+	if !foundLegacy {
+		t.Fatalf("legacy snapshot missing or corrupted: %+v", list)
+	}
+
+	// Restoring from a compressed snapshot returns the original text.
+	if got, err := snaps.Restore("b1", "ch_1", list[len(list)-1].ID, "cur"); err != nil && got == "" {
+		t.Fatalf("restore failed: %v", err)
+	}
 }

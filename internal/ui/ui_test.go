@@ -3,13 +3,17 @@ package ui
 import (
 	"bytes"
 	"log"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	m "github.com/egoist/mygo/ui"
 
 	"github.com/gzp233/goWrite/internal/config"
+	"github.com/gzp233/goWrite/internal/editor"
+	"github.com/gzp233/goWrite/internal/model"
 	"github.com/gzp233/goWrite/internal/store"
 )
 
@@ -116,5 +120,360 @@ func TestAppHeadlessRenderAndWorkflow(t *testing.T) {
 
 	if strings.Contains(logBuf.String(), "writes a signal") {
 		t.Fatalf("unexpected mygo signal write warning during view render:\n%s", logBuf.String())
+	}
+}
+
+// newHeadlessApp builds an App over a throwaway workspace with the sample book.
+func newHeadlessApp(t *testing.T) (*App, *config.Config) {
+	t.Helper()
+	ws := t.TempDir()
+	cfg := config.Default()
+	cfg.WorkspaceDir = ws
+	cfg.Updater.AutoCheckOnStartup = false
+	repo := store.NewFSRepo(ws)
+	if err := repo.EnsureBootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := store.OpenSQLiteIndex(filepath.Join(ws, ".cache", "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := NewApp(cfg, filepath.Join(t.TempDir(), "config.yaml"), repo, idx, nil)
+	if err != nil {
+		idx.Close()
+		t.Fatalf("NewApp: %v", err)
+	}
+	t.Cleanup(func() {
+		app.StopBackground()
+	})
+	return app, cfg
+}
+
+func TestDeleteLastBookClearsDataAndLeavesEmptyWorkspace(t *testing.T) {
+	app, _ := newHeadlessApp(t)
+	if !app.HasBooks.Peek() {
+		t.Fatalf("expected a book from bootstrap")
+	}
+	book := app.currentBook()
+	if book == nil {
+		t.Fatalf("expected a current book")
+	}
+
+	app.OpenDeleteBookDialog(book)
+	app.DeleteBookPermanently(book.DirName)
+
+	if app.HasBooks.Peek() {
+		t.Fatalf("expected HasBooks false after deleting the only novel")
+	}
+	if app.currentBook() != nil || app.currentChapter() != nil {
+		t.Fatalf("expected no current book/chapter after deletion")
+	}
+	if app.ActiveChapterID.Peek() != "" || app.ChapterTitle.Peek() != "" {
+		t.Fatalf("chapter state must be cleared, got id=%q title=%q", app.ActiveChapterID.Peek(), app.ChapterTitle.Peek())
+	}
+	if app.Bridge.PlainText() != "" {
+		t.Fatalf("editor should be empty, got %q", app.Bridge.PlainText())
+	}
+	if _, err := os.Stat(app.Repo.BookDir(book.DirName)); !os.IsNotExist(err) {
+		t.Fatalf("book directory must be gone, stat err=%v", err)
+	}
+	// Restarting over the same workspace must not recreate the sample book.
+	repo := store.NewFSRepo(app.Repo.WorkspaceDir)
+	if err := repo.EnsureBootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	if books, err := repo.ListBooks(); err != nil || len(books) != 0 {
+		t.Fatalf("sample book must stay deleted across restarts, got %d err=%v", len(books), err)
+	}
+	// The empty workspace must still render.
+	if img := m.Render(app.View, 980, 720, 1); img == nil {
+		t.Fatalf("expected empty workspace to render")
+	}
+}
+
+func TestExternalChangeReloadsCleanChapterAndBacksUpDirtyOne(t *testing.T) {
+	app, _ := newHeadlessApp(t)
+	book := app.currentBook()
+	if book == nil {
+		t.Fatal("expected book")
+	}
+	ch := app.currentChapter()
+	if ch == nil {
+		t.Fatal("expected chapter")
+	}
+	chapterPath := filepath.Join(app.Repo.BookDir(book.DirName), "chapters", ch.FileName)
+
+	// 1. Clean editor: an external write is loaded into the UI.
+	if err := os.WriteFile(chapterPath, []byte("---\nid: "+ch.ID+"\ntitle: 外部标题\n---\n\n外部改写的正文。"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	app.handleExternalChange(chapterPath)
+	if got := app.Bridge.PlainText(); !strings.Contains(got, "外部改写的正文") {
+		t.Fatalf("external body should be reloaded, got %q", got)
+	}
+	if app.ChapterTitle.Peek() != "外部标题" {
+		t.Fatalf("external title should be reloaded, got %q", app.ChapterTitle.Peek())
+	}
+
+	// 2. Dirty editor: the disk version is preserved as a conflict copy on save.
+	app.Bridge.Doc.InsertText("\n\n本地未保存段落。")
+	app.Dirty.Set(app.Bridge.MarkChanged())
+	if err := os.WriteFile(chapterPath, []byte("---\nid: "+ch.ID+"\ntitle: 又改一次\n---\n\n同步引擎写入的新正文。"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	app.SaveCurrentChapter("测试保存")
+
+	entries, err := os.ReadDir(filepath.Dir(chapterPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var conflict string
+	for _, ent := range entries {
+		if strings.Contains(ent.Name(), ".conflict-") {
+			conflict = ent.Name()
+		}
+	}
+	if conflict == "" {
+		t.Fatalf("expected a conflict copy holding the external body, entries=%v", entries)
+	}
+	raw, err := os.ReadFile(filepath.Join(filepath.Dir(chapterPath), conflict))
+	if err != nil || !strings.Contains(string(raw), "同步引擎写入的新正文") {
+		t.Fatalf("conflict copy must hold the external version, got %q err=%v", string(raw), err)
+	}
+	if body := app.Bridge.PlainText(); !strings.Contains(body, "本地未保存段落") {
+		t.Fatalf("local unsaved text must survive, got %q", body)
+	}
+}
+
+func TestManualOnlyModeAsksBeforeDiscardingEdits(t *testing.T) {
+	app, cfg := newHeadlessApp(t)
+	cfg.SaveMode = config.SaveModeManualOnly
+
+	first := app.currentChapter()
+	if first == nil || len(app.Chapters.Peek()) < 2 {
+		t.Fatalf("expected at least two chapters")
+	}
+	other := app.Chapters.Peek()[0]
+	if other.ID == first.ID {
+		other = app.Chapters.Peek()[1]
+	}
+
+	app.Bridge.Doc.InsertText("\n\n尚未保存的段落。")
+	app.Dirty.Set(true)
+
+	app.selectChapter(other.ID, true)
+	if !app.UnsavedOpen.Peek() {
+		t.Fatalf("expected the unsaved-changes prompt, editor switched silently")
+	}
+	if app.ActiveChapterID.Peek() != first.ID {
+		t.Fatalf("chapter must not switch before the user answers, got %q", app.ActiveChapterID.Peek())
+	}
+
+	// Save and continue keeps the text on disk and then switches.
+	app.ResolveUnsaved("save")
+	if app.UnsavedOpen.Peek() {
+		t.Fatalf("prompt should be closed")
+	}
+	if app.ActiveChapterID.Peek() != other.ID {
+		t.Fatalf("expected to switch after saving, got %q", app.ActiveChapterID.Peek())
+	}
+	saved, err := os.ReadFile(filepath.Join(app.Repo.BookDir(app.CurrentBookDir.Peek()), "chapters", first.FileName))
+	if err != nil || !strings.Contains(string(saved), "尚未保存的段落") {
+		t.Fatalf("saved chapter must contain the edits, got %q err=%v", string(saved), err)
+	}
+}
+
+func TestManualOnlyDiscardLeavesDiskUntouched(t *testing.T) {
+	app, cfg := newHeadlessApp(t)
+	cfg.SaveMode = config.SaveModeManualOnly
+	first := app.currentChapter()
+	other := app.Chapters.Peek()[0]
+	if other.ID == first.ID {
+		other = app.Chapters.Peek()[1]
+	}
+	before, err := os.ReadFile(filepath.Join(app.Repo.BookDir(app.CurrentBookDir.Peek()), "chapters", first.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app.Bridge.Doc.InsertText("\n\n丢弃这段。")
+	app.Dirty.Set(true)
+	app.selectChapter(other.ID, true)
+	app.ResolveUnsaved("discard")
+
+	if app.ActiveChapterID.Peek() != other.ID {
+		t.Fatalf("expected to switch after discarding, got %q", app.ActiveChapterID.Peek())
+	}
+	after, err := os.ReadFile(filepath.Join(app.Repo.BookDir(app.CurrentBookDir.Peek()), "chapters", first.FileName))
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("discard must not write the abandoned edit")
+	}
+}
+
+func TestManualOnlyProtectsEditsWhenSwitchingBooks(t *testing.T) {
+	app, cfg := newHeadlessApp(t)
+	cfg.SaveMode = config.SaveModeManualOnly
+
+	first := app.currentBook()
+	if _, err := app.Repo.CreateBook("第二本小说", "", 3000); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.refreshBooks(); err != nil {
+		t.Fatal(err)
+	}
+	second := ""
+	for _, b := range app.Books.Peek() {
+		if b.DirName != first.DirName {
+			second = b.DirName
+		}
+	}
+	if second == "" {
+		t.Fatalf("expected a second book")
+	}
+
+	app.Bridge.Doc.InsertText("\n\n跨书切换前的草稿。")
+	app.Dirty.Set(true)
+	app.OpenBook(second)
+
+	if !app.UnsavedOpen.Peek() {
+		t.Fatalf("switching books must ask before discarding edits")
+	}
+	if app.CurrentBookDir.Peek() != first.DirName {
+		t.Fatalf("book must not switch before the user answers")
+	}
+	app.ResolveUnsaved("save")
+	if app.CurrentBookDir.Peek() != second {
+		t.Fatalf("expected switch to %q after saving, got %q", second, app.CurrentBookDir.Peek())
+	}
+}
+
+func TestExportFileNameCannotEscapeWorkspace(t *testing.T) {
+	for _, title := range []string{"../../escape", `..\..\escape`, "a/b:c*?", "   ", "."} {
+		name := exportFileName(title, store.ExportWebNovel)
+		if strings.ContainsAny(name, `/\`) {
+			t.Fatalf("title %q produced a path separator in %q", title, name)
+		}
+		if strings.Contains(name, "..") {
+			t.Fatalf("title %q produced a traversal segment in %q", title, name)
+		}
+		if name == "" || strings.HasPrefix(name, ".") {
+			t.Fatalf("title %q produced an unusable name %q", title, name)
+		}
+	}
+}
+
+func TestExportWritesInsideWorkspace(t *testing.T) {
+	app, _ := newHeadlessApp(t)
+	book := app.currentBook()
+	book.Title = "../../escape_title"
+
+	app.SaveExportToFile(store.ExportWebNovel)
+
+	if _, err := os.Stat(filepath.Join(filepath.Dir(app.Cfg.WorkspaceDir), "escape_title_webnovel.txt")); err == nil {
+		t.Fatalf("export escaped the workspace")
+	}
+	entries, err := os.ReadDir(app.Cfg.WorkspaceDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, ent := range entries {
+		if strings.HasSuffix(ent.Name(), "_webnovel.txt") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected the export inside the workspace, entries=%v", entries)
+	}
+}
+
+func TestEditorDiffStaysCheapOnLongChapters(t *testing.T) {
+	base := strings.Repeat("残阳如血，天元山顶的罡风呼啸而过。", 300) // ~4800 runes
+	edited := strings.Repeat("残阳如血，天元山巅的罡风呼啸而过。", 300)
+
+	start := time.Now()
+	segs := editor.ComputeRuneDiff(base, edited)
+	elapsed := time.Since(start)
+
+	if len(segs) == 0 {
+		t.Fatalf("expected diff segments")
+	}
+	if elapsed > 300*time.Millisecond {
+		t.Fatalf("diff took %s, expected the bounded algorithm to stay fast", elapsed)
+	}
+	// Equal+Insert must reconstruct the new text, Equal+Delete the old one.
+	var newText, oldText strings.Builder
+	for _, seg := range segs {
+		switch seg.Op {
+		case editor.DiffEqual:
+			newText.WriteString(seg.Text)
+			oldText.WriteString(seg.Text)
+		case editor.DiffInsert:
+			newText.WriteString(seg.Text)
+		case editor.DiffDelete:
+			oldText.WriteString(seg.Text)
+		}
+	}
+	if newText.String() != edited {
+		t.Fatalf("diff must reconstruct the new text")
+	}
+	if oldText.String() != base {
+		t.Fatalf("diff must reconstruct the old text")
+	}
+}
+
+func TestConflictHintsUseBookRulesNotHardcodedNovel(t *testing.T) {
+	app, _ := newHeadlessApp(t)
+	book := app.currentBook()
+	ch := app.currentChapter()
+	if book == nil || ch == nil {
+		t.Fatal("expected book and chapter")
+	}
+
+	// The sample book's shipped rule should fire on the seeded contradiction.
+	app.ActiveChapterID.Set("ch_085")
+	ch085 := app.currentChapter()
+	hints := app.localRuleHints(book, ch085, "他左手食指轻轻敲击着剑鞘")
+	if len(hints) == 0 {
+		t.Fatalf("expected the book's own rule to fire")
+	}
+
+	// A different novel with no rules must produce no hints at all: nothing
+	// about any particular story may be baked into the app.
+	other, err := app.Repo.CreateBook("无规则小说", "", 3000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherCh, err := app.Repo.CreateChapter(other, other.Volumes[0].ID, "第1章")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherCh.Characters = []string{"linyuan"}
+	if hints := app.localRuleHints(other, otherCh, "他左手食指轻轻敲击着剑鞘"); len(hints) != 0 {
+		t.Fatalf("a book without rules must not inherit sample logic, got %+v", hints)
+	}
+}
+
+func TestConflictRuleRoundTrip(t *testing.T) {
+	app, _ := newHeadlessApp(t)
+	book := app.currentBook()
+	rules := []model.ConflictRule{
+		{ID: "r1", Title: "断剑不可复原", StateContains: "断剑", TextContains: "完好的剑"},
+	}
+	if err := app.Repo.SaveConflictRules(book.DirName, rules); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := app.Repo.LoadConflictRules(book.DirName)
+	if err != nil || len(loaded) != 1 || loaded[0].ID != "r1" {
+		t.Fatalf("rules did not round-trip: %+v err=%v", loaded, err)
+	}
+
+	app.Characters.Set([]*model.Character{{
+		ID: "c1", Name: "剑客",
+		StateLog: []model.StateLogEntry{{ChapterID: "ch_012", Label: "断剑无法复原"}},
+	}})
+	hints := app.localRuleHints(book, app.Chapters.Peek()[0], "他抽出一柄完好的剑")
+	if len(hints) != 1 {
+		t.Fatalf("expected the custom rule to fire, got %+v", hints)
 	}
 }

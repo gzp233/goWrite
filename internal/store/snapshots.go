@@ -1,11 +1,14 @@
 package store
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,7 +18,11 @@ import (
 	"github.com/gzp233/goWrite/internal/model"
 )
 
-// SnapshotStore manages per-chapter diff-only history snapshots in .cache/snapshots/.
+// SnapshotStore keeps full per-chapter history copies under .cache/snapshots/.
+// Each file is a gzip-compressed JSON record: the manuscript text is stored
+// whole (a chain of deltas would make one damaged file lose every later
+// version), but compression keeps a 10-version cap small, and Chinese text
+// would otherwise grow ~3x from JSON escaping alone.
 type SnapshotStore struct {
 	WorkspaceDir string
 	MaxSnapshots int
@@ -63,16 +70,12 @@ func (s *SnapshotStore) CreateIfChanged(bookID, chapterID, reason, content strin
 		SHA256:    hash,
 		Content:   content,
 	}
-	data, err := json.MarshalIndent(snap, "", "  ")
+	data, err := json.Marshal(snap)
 	if err != nil {
 		return nil, false, err
 	}
-	path := filepath.Join(dir, snap.ID+".json")
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return nil, false, err
-	}
-	if err := os.Rename(tmp, path); err != nil {
+	path := filepath.Join(dir, snap.ID+".json.gz")
+	if err := writeGzipAtomic(path, data); err != nil {
 		return nil, false, err
 	}
 
@@ -80,6 +83,56 @@ func (s *SnapshotStore) CreateIfChanged(bookID, chapterID, reason, content strin
 		return &snap, true, err
 	}
 	return &snap, true, nil
+}
+
+// writeGzipAtomic compresses data and renames it into place so a crash cannot
+// leave a half-written history file.
+func writeGzipAtomic(path string, data []byte) error {
+	tmp := path + ".tmp"
+	f, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	zw := gzip.NewWriter(f)
+	if _, err := zw.Write(data); err != nil {
+		zw.Close()
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := zw.Close(); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// readSnapshot loads one history file, accepting both the current .json.gz
+// form and the older uncompressed .json one.
+func readSnapshot(path string) (model.Snapshot, error) {
+	var snap model.Snapshot
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return snap, err
+	}
+	if strings.HasSuffix(path, ".gz") {
+		zr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return snap, err
+		}
+		defer zr.Close()
+		raw, err = io.ReadAll(zr)
+		if err != nil {
+			return snap, err
+		}
+	}
+	err = json.Unmarshal(raw, &snap)
+	return snap, err
 }
 
 // List returns snapshots for a chapter sorted newest-first.
@@ -94,17 +147,18 @@ func (s *SnapshotStore) List(bookID, chapterID string) ([]model.Snapshot, error)
 	}
 	var out []model.Snapshot
 	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+		if ent.IsDir() {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(dir, ent.Name()))
+		name := ent.Name()
+		if !strings.HasSuffix(name, ".json") && !strings.HasSuffix(name, ".json.gz") {
+			continue
+		}
+		snap, err := readSnapshot(filepath.Join(dir, name))
 		if err != nil {
 			continue
 		}
-		var snap model.Snapshot
-		if err := json.Unmarshal(b, &snap); err == nil {
-			out = append(out, snap)
-		}
+		out = append(out, snap)
 	}
 	slices.SortFunc(out, func(a, b model.Snapshot) int {
 		return strings.Compare(b.ID, a.ID)
@@ -119,9 +173,18 @@ func (s *SnapshotStore) prune(bookID, chapterID string) error {
 	}
 	dir := s.chapterDir(bookID, chapterID)
 	for _, old := range all[s.MaxSnapshots:] {
+		_ = os.Remove(filepath.Join(dir, old.ID+".json.gz"))
 		_ = os.Remove(filepath.Join(dir, old.ID+".json"))
 	}
 	return nil
+}
+
+// DeleteBook removes every snapshot directory that belongs to bookID.
+func (s *SnapshotStore) DeleteBook(bookID string) error {
+	if bookID == "" || strings.ContainsAny(bookID, `/\`) || strings.Contains(bookID, "..") {
+		return fmt.Errorf("非法的书 ID：%q", bookID)
+	}
+	return os.RemoveAll(filepath.Join(s.WorkspaceDir, ".cache", "snapshots", bookID))
 }
 
 // Restore backs up currentContent if changed, then returns the target snapshot's content.

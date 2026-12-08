@@ -52,3 +52,46 @@ func TestCountWordsModes(t *testing.T) {
 		t.Fatalf("expected 15 Han chars, got %d", hanOnly)
 	}
 }
+
+func TestEvaluateConflictRulesHonorsChapterOrder(t *testing.T) {
+	book := &Book{
+		ID: "b1",
+		Volumes: []Volume{
+			{ID: "v1", ChapterIDs: []string{"ch_010", "ch_040", "ch_085"}},
+		},
+	}
+	order := book.ChapterOrderMap()
+	chars := []*Character{
+		{
+			ID: "linyuan", Name: "林渊",
+			StateLog: []StateLogEntry{
+				{ChapterID: "ch_040", Label: "左手齐根失去食指"},
+				{ChapterID: "ch_085", Label: "重塑肉身，手指复生"},
+			},
+		},
+	}
+	rules := []ConflictRule{
+		{ID: "r1", Title: "缺指", StateContains: "失去食指", TextContains: "食指"},
+		{ID: "r2", Title: "无效规则", StateContains: "", TextContains: "食指"}, // ignored
+	}
+
+	// Editing before the injury: no state node applies yet.
+	if hits := EvaluateConflictRules(order, chars, "ch_010", rules, "左手食指轻敲剑鞘"); len(hits) != 0 {
+		t.Fatalf("expected no hits before the state was recorded, got %+v", hits)
+	}
+	// Editing the chapter where the injury lands: the rule applies.
+	hits := EvaluateConflictRules(order, chars, "ch_040", rules, "左手食指轻敲剑鞘")
+	if len(hits) != 1 || hits[0].Rule.ID != "r1" || hits[0].Character != "林渊" {
+		t.Fatalf("expected the injury rule to fire, got %+v", hits)
+	}
+	// Text that does not mention the constrained word never triggers.
+	if hits := EvaluateConflictRules(order, chars, "ch_040", rules, "他握住剑柄"); len(hits) != 0 {
+		t.Fatalf("expected no hit without the trigger word, got %+v", hits)
+	}
+	// At a later chapter the finger was restored, but the old state node is
+	// still at or before it, so the rule keeps firing: state_log is cumulative
+	// and a recovery must be expressed as a newer node, not by deleting history.
+	if hits := EvaluateConflictRules(order, chars, "ch_085", rules, "食指"); len(hits) != 1 {
+		t.Fatalf("expected the historical injury to still apply, got %+v", hits)
+	}
+}

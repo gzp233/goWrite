@@ -47,6 +47,9 @@ func (a *App) View() {
 		).Children(func() {
 			m.Show(func() bool {
 				v := a.ActiveView.Get()
+				if !a.HasBooks.Get() {
+					return false
+				}
 				return a.SidebarOpen.Get() && !a.ZenMode.Get() && v != ViewBooks && v != ViewSettings
 			}, func() {
 				a.sidebarView()
@@ -70,13 +73,17 @@ func (a *App) View() {
 					case ViewSettings:
 						a.settingsView()
 					default:
+						if !a.HasBooks.Get() {
+							a.booksView()
+							return
+						}
 						a.editorView()
 					}
 				})
 			})
 
 			m.Show(func() bool {
-				return !a.ZenMode.Get() && a.ActiveView.Get() == ViewEditor
+				return a.HasBooks.Get() && !a.ZenMode.Get() && a.ActiveView.Get() == ViewEditor
 			}, func() {
 				a.inspectorView()
 			})
@@ -89,6 +96,8 @@ func (a *App) View() {
 	a.moveChapterDialog()
 	a.newBookDialog()
 	a.editBookDialog()
+	a.deleteBookDialog()
+	a.unsavedChangesDialog()
 	a.exportDialog()
 }
 

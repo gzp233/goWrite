@@ -29,6 +29,11 @@ func NewAgyCLIProvider(binaryPath string, extraArgs []string) *AgyCLIProvider {
 func (p *AgyCLIProvider) Name() string { return "Agy CLI (stream-json)" }
 
 func (p *AgyCLIProvider) StreamChat(ctx context.Context, req ChatRequest, onToken func(string)) error {
+	// exec.CommandContext kills the process when the deadline passes, so a
+	// hung CLI cannot pin a goroutine and the review spinner forever.
+	ctx, cancel := context.WithTimeout(ctx, req.EffectiveTimeout())
+	defer cancel()
+
 	args := []string{
 		"--input-format", "stream-json",
 		"--output-format", "stream-json",

@@ -17,7 +17,7 @@ GoWrite 完全使用 Go 语言编写，基于 [MyGo](https://github.com/egoist/m
 - **Local-First 本地优先**：以 Markdown + YAML 作为唯一真相源，`.cache/index.db` 仅为可随时重建的本地 SQLite 缓存。
 - **分层卡片与双主题**：内置日间「暖灰卡纸（Warm Stone）」与夜间「暮夜浮卡（Dark Layered）」双主题，支持一键切换与「专注模式」。
 - **所见即所得写作体验**：基于 `mygo/ui/richtext` 渲染长篇单章，支持中文字体选择、字号切换（14–26 号字）、中文首行缩进两字符与双口径字数统计。
-- **不改 ID 的目录调序与历史副本**：通过 `book.yaml` 维护卷章顺序，右键章节支持「移动到第 X 章前 / 后」而不改动文件与稳定 ID；支持手动保存、关闭章节/窗口自动保存及可配置间隔（秒）的定时自动保存，仅正文发生变动时保留差异历史副本（默认上限 10 份）。
+- **不改 ID 的目录调序与历史副本**：通过 `book.yaml` 维护卷章顺序，右键章节支持「移动到第 X 章前 / 后」而不改动文件与稳定 ID；支持手动保存、关闭章节/窗口自动保存及可配置间隔（秒）的定时自动保存，仅正文发生变动时保留历史副本（默认上限 10 份，gzip 压缩存储）。
 - **多书管理与设定联动**：内置小说管理（新建小说、编辑作品信息、分卷管理、安全归档）、角色档案、世界观设定、伏笔追踪表与时间线视图；角色 `state_log` 按章节严格过滤，回头修改早期章节不误报未来状态冲突。
 - **非 RAG 精准上下文 AI 助手**：支持 DeepSeek HTTP SSE 与本地 `agy` CLI（`stdin` + `stream-json`）双引擎；按需手动触发选区/全章逻辑体检，自动拼装前 3 章摘要、截止当前章的角色状态、未回收伏笔规则与 `@` 显式引用，并提供红绿 Diff 审阅卡片。
 - **纯 Go 中文全文检索**：基于 `modernc.org/sqlite` FTS5 + 中文 Bigram 预分词，零 CGO 支持 2 字人名与关键词秒级检索（`⌘K`）。
@@ -59,7 +59,7 @@ go tool mygo build -platform darwin/arm64,darwin/amd64,windows/amd64
 | `internal/config/` | 配置模型、用户配置目录自动读写与边界归一化 |
 | `internal/theme/` | Warm Stone / Dark Layered 配色 Token 与主题字体适配 |
 | `internal/model/` | Book、Chapter、Character（含 `state_log`）、Foreshadowing、Timeline 领域模型 |
-| `internal/store/` | Markdown + YAML 原子读写、差异历史副本、SQLite FTS5 中文 Bigram 索引、`fsnotify` 监听与导出 |
+| `internal/store/` | Markdown + YAML 原子读写、gzip 历史副本、SQLite FTS5 中文 Bigram 索引、`fsnotify` 监听与导出 |
 | `internal/editor/` | `mygo/ui/richtext` 桥接与红绿 Diff 审阅状态机 |
 | `internal/ai/` | DeepSeek SSE、`agy` CLI 管道与非 RAG 上下文拼装器 |
 | `internal/sync/` | S3 / OSS / R2 SigV4 客户端与三方增量同步冲突保护引擎 |

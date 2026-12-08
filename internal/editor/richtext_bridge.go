@@ -62,6 +62,25 @@ func (b *Bridge) SelectedText() (text string, start int, end int) {
 	return slice.PlainText(), anchor, caret
 }
 
+// ReplaceRuneRange replaces the document's runes [start,end) with text, keeping
+// the surrounding formatting intact and recording one undo step. The AI review
+// path uses it so accepting a proposal never has to guess Markdown offsets.
+func (b *Bridge) ReplaceRuneRange(start, end int, text string) bool {
+	n := b.Doc.Text().Len()
+	if start < 0 || end < start || end > n {
+		return false
+	}
+	replaced := false
+	b.Doc.Edit(func(e *richtext.Edit) {
+		e.ReplaceString(start, end, text, b.Doc.TypingAttributes())
+		replaced = true
+	})
+	if replaced {
+		b.Dirty = b.MarkChanged()
+	}
+	return replaced
+}
+
 // MarkChanged updates Dirty based on comparison against LastSavedMD.
 func (b *Bridge) MarkChanged() bool {
 	b.Dirty = b.Markdown() != b.LastSavedMD

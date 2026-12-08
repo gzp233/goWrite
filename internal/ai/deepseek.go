@@ -31,7 +31,9 @@ func NewDeepSeekProvider(baseURL, apiKey, model string) *DeepSeekProvider {
 		BaseURL: strings.TrimRight(baseURL, "/"),
 		APIKey:  apiKey,
 		Model:   model,
-		Client:  &http.Client{},
+		// No client timeout: StreamChat owns the deadline through context so a
+		// caller can also cancel it.
+		Client: &http.Client{},
 	}
 }
 
@@ -39,8 +41,12 @@ func (p *DeepSeekProvider) Name() string { return "DeepSeek SSE" }
 
 func (p *DeepSeekProvider) StreamChat(ctx context.Context, req ChatRequest, onToken func(string)) error {
 	if p.APIKey == "" {
-		return errors.New("DeepSeek API Key 未配置，请在本地 config.local.yaml 中填写 ai.deepseek.api_key")
+		return errors.New("DeepSeek API Key 未配置，请在应用内「系统配置」填写 ai.deepseek.api_key")
 	}
+	// Always bound the call: a stalled SSE stream would otherwise hang the
+	// review panel and leak this goroutine for the life of the process.
+	ctx, cancel := context.WithTimeout(ctx, req.EffectiveTimeout())
+	defer cancel()
 
 	msgs := make([]ChatMessage, 0, len(req.Messages)+1)
 	if req.SystemPrompt != "" {
@@ -117,5 +123,14 @@ func (p *DeepSeekProvider) StreamChat(ctx context.Context, req ChatRequest, onTo
 			}
 		}
 	}
-	return scanner.Err()
+	if err := scanner.Err(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("AI 请求已超时或取消：%w", ctx.Err())
+		}
+		return err
+	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("AI 请求已超时或取消：%w", ctx.Err())
+	}
+	return nil
 }

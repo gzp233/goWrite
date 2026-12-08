@@ -36,13 +36,11 @@ func main() {
 
 	var watcher *store.Watcher
 	watcher, err = store.StartWatcher(cfg.WorkspaceDir, func(path string) {
-		books, err := repo.ListBooks()
-		if err != nil {
-			return
-		}
-		for _, b := range books {
-			_ = idx.Rebuild(repo, b.DirName)
-		}
+		// Files can change behind the app: a second editor, git checkout, or
+		// the cloud sync engine. Reload them into the UI and reindex only the
+		// affected book; dropping the event makes the next save overwrite the
+		// newer file.
+		appUI.NotifyExternalChange(path)
 	})
 	if err != nil {
 		log.Printf("watcher disabled: %v", err)
@@ -54,6 +52,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("init app: %v", err)
 	}
+	appUI.SetExternalChangeHandler(app)
 
 	mygo.App.SetName("GoWrite")
 	mygo.App.OnWindowAllClosed(func() {

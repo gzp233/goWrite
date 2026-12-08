@@ -101,12 +101,32 @@ func (a *App) inspectorView() {
 				})
 				m.TextArea(a.AIQuickPrompt).Style(s.Width(s.Fill), s.Height(72))
 				m.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
-					m.Button("+@林渊").OnClick(func() {
-						a.AIQuickPrompt.Update(func(v string) string { return strings.TrimSpace(v + " @林渊") })
-					}).Style(s.FontSize(11))
-					m.Button("+@fs_001").OnClick(func() {
-						a.AIQuickPrompt.Update(func(v string) string { return strings.TrimSpace(v + " @fs_001") })
-					}).Style(s.FontSize(11))
+					// Offer the characters actually linked to this chapter, not a
+					// name from the bundled sample book.
+					m.Dynamic(func() {
+						ch := a.currentChapter()
+						if ch == nil || len(ch.Characters) == 0 {
+							return
+						}
+						byID := make(map[string]string, len(a.Characters.Get()))
+						for _, c := range a.Characters.Get() {
+							byID[c.ID] = c.Name
+						}
+						m.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
+							for _, cid := range ch.Characters {
+								name := byID[cid]
+								if name == "" {
+									continue
+								}
+								mention := "@" + name
+								m.Button("+" + mention).OnClick(func() {
+									a.AIQuickPrompt.Update(func(v string) string {
+										return strings.TrimSpace(v + " " + mention)
+									})
+								}).Style(s.FontSize(11))
+							}
+						})
+					})
 					m.Spacer()
 					m.PrimaryButton("发送").Disabled(a.AIQuickBusy.Get).OnClick(func() { a.RunQuickAI() })
 				})

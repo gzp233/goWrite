@@ -180,7 +180,13 @@ func (a *App) reviewDiffCard() {
 		m.Show(a.ReviewBusy.Get, func() {
 			m.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 				m.Spinner()
-				m.Text("正在分析设定与状态日志...").Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
+				m.Text("正在分析设定与状态日志...").Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary), s.Grow(1))
+				m.Button("取消").OnClick(func() {
+					a.CancelAICall()
+					a.ReviewBusy.Set(false)
+					a.ReviewOpen.Set(false)
+					a.toast("已取消本次 AI 检查")
+				})
 			})
 		})
 

@@ -9,14 +9,20 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
 type ManifestEntry struct {
 	SHA256 string `json:"sha256"`
 	ETag   string `json:"etag"`
+	// PendingConflict marks an entry whose local and remote versions diverged.
+	// It keeps both sides recorded so later passes do not re-copy the same
+	// conflict on every sync; it clears once the user merges or one side wins.
+	PendingConflict bool `json:"pending_conflict,omitempty"`
 }
 
 type ConflictCopy struct {
@@ -30,6 +36,9 @@ type SyncReport struct {
 	Downloaded []string
 	Trashed    []string
 	Conflicts  []ConflictCopy
+	// Skipped lists remote keys that were rejected before touching the disk,
+	// usually because the key escapes the workspace root.
+	Skipped []string
 }
 
 // Engine runs three-way incremental synchronization (Local vs sync_manifest.json vs Remote)
@@ -39,6 +48,8 @@ type Engine struct {
 	Client       StorageClient
 	OnWrite      func(path string)
 	Now          func() time.Time
+
+	mu sync.Mutex
 }
 
 func NewEngine(workspaceDir string, client StorageClient) *Engine {
@@ -47,6 +58,17 @@ func NewEngine(workspaceDir string, client StorageClient) *Engine {
 		Client:       client,
 		Now:          time.Now,
 	}
+}
+
+// TryLock takes the engine for one sync pass. It reports false when a pass is
+// already running, so a double-click cannot start two passes over one manifest.
+func (e *Engine) TryLock() bool {
+	return e.mu.TryLock()
+}
+
+// Unlock releases the engine after a pass.
+func (e *Engine) Unlock() {
+	e.mu.Unlock()
 }
 
 func (e *Engine) manifestPath() string {
@@ -96,6 +118,11 @@ func shouldSkipSync(relSlash string) bool {
 		strings.HasPrefix(base, ".env") || strings.Contains(base, ".conflict-") || strings.HasSuffix(base, ".tmp") {
 		return true
 	}
+	// App-level files at the workspace root are configuration, not manuscript:
+	// the redacted settings export belongs with the user, not in the cloud.
+	if !strings.Contains(relSlash, "/") && (base == "config.export.yaml" || strings.HasSuffix(base, ".log")) {
+		return true
+	}
 	return false
 }
 
@@ -131,24 +158,105 @@ func (e *Engine) scanLocal() (map[string]string, error) {
 }
 
 func (e *Engine) writeLocalAtomic(relSlash string, data []byte) error {
-	abs := filepath.Join(e.WorkspaceDir, filepath.FromSlash(relSlash))
+	abs, err := e.resolveLocalPath(relSlash)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return err
 	}
-	if e.OnWrite != nil {
-		e.OnWrite(abs)
+	return writeFileAtomicAt(abs, data, e.OnWrite)
+}
+
+// resolveLocalPath maps a remote key to an absolute path and refuses anything
+// that would land outside the workspace (path traversal from a hostile or
+// corrupted bucket).
+func (e *Engine) resolveLocalPath(relSlash string) (string, error) {
+	clean := path.Clean(strings.TrimPrefix(filepath.ToSlash(relSlash), "/"))
+	if clean == "." || clean == "" {
+		return "", fmt.Errorf("空的对象键")
+	}
+	if clean == ".." || strings.HasPrefix(clean, "../") || path.IsAbs(clean) {
+		return "", fmt.Errorf("对象键越界，已拒绝：%q", relSlash)
+	}
+	abs := filepath.Join(e.WorkspaceDir, filepath.FromSlash(clean))
+	root, err := filepath.Abs(e.WorkspaceDir)
+	if err != nil {
+		return "", err
+	}
+	full, err := filepath.Abs(abs)
+	if err != nil {
+		return "", err
+	}
+	if full != root && !strings.HasPrefix(full, root+string(filepath.Separator)) {
+		return "", fmt.Errorf("对象键越界，已拒绝：%q", relSlash)
+	}
+	return full, nil
+}
+
+// writeFileAtomicAt writes data to a temp sibling then renames it into place.
+func writeFileAtomicAt(abs string, data []byte, onWrite func(string)) error {
+	if onWrite != nil {
+		onWrite(abs)
 	}
 	tmp := abs + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, abs)
+	if err := os.Rename(tmp, abs); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
-func conflictRelPath(relSlash string, t time.Time) string {
+// trashLocal moves a file into .trash/<stamp>/ preserving its relative path, so
+// a remote deletion or conflict never silently destroys a local draft.
+func (e *Engine) trashLocal(relSlash string, stamp time.Time) (string, error) {
+	abs, err := e.resolveLocalPath(relSlash)
+	if err != nil {
+		return "", err
+	}
+	if _, err := os.Stat(abs); err != nil {
+		return "", err
+	}
+	trashRel := path.Join(".trash", "sync-"+stamp.Format("20060102-150405"), path.Clean(relSlash))
+	trashAbs, err := e.resolveLocalPath(trashRel)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(trashAbs), 0o755); err != nil {
+		return "", err
+	}
+	if err := os.Rename(abs, trashAbs); err != nil {
+		return "", err
+	}
+	return trashRel, nil
+}
+
+// conflictRelPath builds a conflict copy name that stays unique even when two
+// passes land in the same second.
+func conflictRelPath(relSlash string, t time.Time, seq int) string {
 	ext := filepath.Ext(relSlash)
 	stem := strings.TrimSuffix(relSlash, ext)
-	return fmt.Sprintf("%s.conflict-%s%s", stem, t.Format("20060102-1504"), ext)
+	suffix := fmt.Sprintf(".conflict-%s", t.Format("20060102-150405"))
+	if seq > 0 {
+		suffix += fmt.Sprintf("-%d", seq)
+	}
+	return stem + suffix + ext
+}
+
+// uniqueConflictPath asks the filesystem for a conflict name that is not taken.
+func (e *Engine) uniqueConflictPath(relSlash string, t time.Time) string {
+	for seq := 0; seq < 1000; seq++ {
+		candidate := conflictRelPath(relSlash, t, seq)
+		if abs, err := e.resolveLocalPath(candidate); err == nil {
+			if _, statErr := os.Stat(abs); errors.Is(statErr, os.ErrNotExist) {
+				return candidate
+			}
+		}
+	}
+	return conflictRelPath(relSlash, t, 999)
 }
 
 // Sync performs one incremental three-way synchronization pass.
@@ -156,6 +264,15 @@ func (e *Engine) Sync(ctx context.Context) (*SyncReport, error) {
 	if e.Client == nil {
 		return nil, errors.New("storage client not configured")
 	}
+	lock := e.TryLock
+	if lock == nil {
+		return nil, errors.New("sync engine unavailable")
+	}
+	if !e.TryLock() {
+		return nil, errors.New("已有同步任务在进行中，请稍候")
+	}
+	defer e.Unlock()
+
 	manifest, err := e.loadManifest()
 	if err != nil {
 		return nil, err
@@ -166,13 +283,15 @@ func (e *Engine) Sync(ctx context.Context) (*SyncReport, error) {
 	}
 	remoteList, err := e.Client.ListObjects(ctx, "")
 	if err != nil {
+		// An incomplete listing looks exactly like mass deletion, so never act on it.
 		return nil, err
 	}
 	remoteMap := make(map[string]RemoteObject, len(remoteList))
 	for _, obj := range remoteList {
-		if !shouldSkipSync(obj.Key) {
-			remoteMap[obj.Key] = obj
+		if shouldSkipSync(obj.Key) {
+			continue
 		}
+		remoteMap[obj.Key] = obj
 	}
 
 	allKeys := make(map[string]struct{})
@@ -187,7 +306,25 @@ func (e *Engine) Sync(ctx context.Context) (*SyncReport, error) {
 	}
 
 	report := &SyncReport{}
-	newManifest := make(map[string]ManifestEntry, len(allKeys))
+	// Decisions of this pass. They are folded into the manifest as soon as each
+	// key is settled, so a failure halfway does not discard uploads or
+	// downloads that already happened (and repeat them next time).
+	next := make(map[string]ManifestEntry, len(allKeys))
+	removed := make(map[string]struct{})
+	commit := func() {
+		for k := range removed {
+			delete(manifest, k)
+		}
+		for k, v := range next {
+			manifest[k] = v
+		}
+		clear(removed)
+		clear(next)
+		if err := e.saveManifest(manifest); err != nil {
+			_ = err // a lost manifest write only costs a repeat, never data
+		}
+	}
+	now := e.Now()
 
 	for k := range allKeys {
 		man, inMan := manifest[k]
@@ -197,26 +334,37 @@ func (e *Engine) Sync(ctx context.Context) (*SyncReport, error) {
 		locChanged := !inMan || (inLoc && locSHA != man.SHA256)
 		remChanged := !inMan || (inRem && rem.ETag != man.ETag)
 
+		// A key that exists on neither side is gone for good: forgetting it here
+		// is what keeps the manifest from growing forever.
+		if !inLoc && !inRem {
+			removed[k] = struct{}{}
+			commit()
+			continue
+		}
+
 		switch {
 		case inLoc && inRem:
 			if inMan && !locChanged && !remChanged {
-				newManifest[k] = man
+				next[k] = man
 				continue
 			}
 			if !inMan || (locChanged && remChanged) {
-				// Both sides changed or independently created -> inspect bytes; if different, write Conflict Copy.
+				// Both sides changed or independently created -> inspect bytes;
+				// if different, keep the remote version as a Conflict Copy.
 				remData, remETag, err := e.Client.GetObject(ctx, k)
 				if err != nil {
+					commit()
 					return nil, err
 				}
 				remSum := sha256.Sum256(remData)
 				remSHA := hex.EncodeToString(remSum[:])
 				if remSHA == locSHA {
-					newManifest[k] = ManifestEntry{SHA256: locSHA, ETag: remETag}
+					next[k] = ManifestEntry{SHA256: locSHA, ETag: remETag}
 					continue
 				}
-				cRel := conflictRelPath(k, e.Now())
+				cRel := e.uniqueConflictPath(k, now)
 				if err := e.writeLocalAtomic(cRel, remData); err != nil {
+					commit()
 					return nil, err
 				}
 				report.Conflicts = append(report.Conflicts, ConflictCopy{
@@ -224,48 +372,64 @@ func (e *Engine) Sync(ctx context.Context) (*SyncReport, error) {
 					ConflictPath: cRel,
 					RemoteETag:   remETag,
 				})
-				newManifest[k] = man
+				// Record both current sides and mark the entry pending so the same
+				// divergence is not copied again on every later pass.
+				next[k] = ManifestEntry{SHA256: locSHA, ETag: remETag, PendingConflict: true}
 			} else if locChanged && !remChanged {
 				data, err := os.ReadFile(filepath.Join(e.WorkspaceDir, filepath.FromSlash(k)))
 				if err != nil {
+					commit()
 					return nil, err
 				}
 				etag, err := e.Client.PutObject(ctx, k, data)
 				if err != nil {
+					commit()
 					return nil, err
 				}
 				report.Uploaded = append(report.Uploaded, k)
-				newManifest[k] = ManifestEntry{SHA256: locSHA, ETag: etag}
+				next[k] = ManifestEntry{SHA256: locSHA, ETag: etag}
+				commit()
 			} else if !locChanged && remChanged {
 				data, etag, err := e.Client.GetObject(ctx, k)
 				if err != nil {
+					commit()
 					return nil, err
 				}
 				if err := e.writeLocalAtomic(k, data); err != nil {
+					commit()
 					return nil, err
 				}
 				sum := sha256.Sum256(data)
 				report.Downloaded = append(report.Downloaded, k)
-				newManifest[k] = ManifestEntry{SHA256: hex.EncodeToString(sum[:]), ETag: etag}
+				next[k] = ManifestEntry{SHA256: hex.EncodeToString(sum[:]), ETag: etag}
+				commit()
 			}
 
 		case inLoc && !inRem:
 			if inMan && !locChanged {
-				// Deleted remotely and unmodified locally -> remove local cleanly
-				_ = os.Remove(filepath.Join(e.WorkspaceDir, filepath.FromSlash(k)))
-				report.Trashed = append(report.Trashed, k)
+				// Deleted remotely and unmodified locally -> keep the draft locally
+				// under .trash instead of deleting it outright.
+				if trashRel, err := e.trashLocal(k, now); err != nil {
+					commit()
+					return nil, err
+				} else {
+					report.Trashed = append(report.Trashed, trashRel)
+				}
 			} else {
 				// New local file (or modified locally while deleted remotely) -> upload
 				data, err := os.ReadFile(filepath.Join(e.WorkspaceDir, filepath.FromSlash(k)))
 				if err != nil {
+					commit()
 					return nil, err
 				}
 				etag, err := e.Client.PutObject(ctx, k, data)
 				if err != nil {
+					commit()
 					return nil, err
 				}
 				report.Uploaded = append(report.Uploaded, k)
-				newManifest[k] = ManifestEntry{SHA256: locSHA, ETag: etag}
+				next[k] = ManifestEntry{SHA256: locSHA, ETag: etag}
+				commit()
 			}
 
 		case !inLoc && inRem:
@@ -276,27 +440,33 @@ func (e *Engine) Sync(ctx context.Context) (*SyncReport, error) {
 					_, _ = e.Client.PutObject(ctx, ".trash/"+k, remData)
 				}
 				if err := e.Client.DeleteObject(ctx, k); err != nil {
+					commit()
 					return nil, err
 				}
 				report.Trashed = append(report.Trashed, k)
 			} else {
-				// New remote file -> download
+				// New remote file -> download, but never outside the workspace.
+				if _, err := e.resolveLocalPath(k); err != nil {
+					report.Skipped = append(report.Skipped, k)
+					continue
+				}
 				data, etag, err := e.Client.GetObject(ctx, k)
 				if err != nil {
+					commit()
 					return nil, err
 				}
 				if err := e.writeLocalAtomic(k, data); err != nil {
+					commit()
 					return nil, err
 				}
 				sum := sha256.Sum256(data)
 				report.Downloaded = append(report.Downloaded, k)
-				newManifest[k] = ManifestEntry{SHA256: hex.EncodeToString(sum[:]), ETag: etag}
+				next[k] = ManifestEntry{SHA256: hex.EncodeToString(sum[:]), ETag: etag}
+				commit()
 			}
 		}
 	}
 
-	if err := e.saveManifest(newManifest); err != nil {
-		return nil, err
-	}
+	commit()
 	return report, nil
 }
