@@ -94,6 +94,7 @@ func shouldIgnorePath(path string) bool {
 	return strings.Contains(clean, "/.cache") ||
 		strings.HasSuffix(clean, "/.cache") ||
 		strings.Contains(clean, "/.git") ||
+		strings.Contains(clean, "/.trash") ||
 		strings.HasSuffix(clean, ".tmp")
 }
 
@@ -135,7 +136,7 @@ func (w *Watcher) loop() {
 			if ev.Has(fsnotify.Create) {
 				_ = w.addTree(ev.Name)
 			}
-			if ev.Has(fsnotify.Write) || ev.Has(fsnotify.Create) || ev.Has(fsnotify.Rename) {
+			if ev.Has(fsnotify.Write) || ev.Has(fsnotify.Create) || ev.Has(fsnotify.Rename) || ev.Has(fsnotify.Remove) {
 				if strings.HasSuffix(ev.Name, ".md") || strings.HasSuffix(ev.Name, ".yaml") {
 					pendingMu.Lock()
 					pending[ev.Name] = struct{}{}

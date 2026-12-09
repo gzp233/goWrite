@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -52,7 +54,7 @@ type App struct {
 	Index      *store.SQLiteIndex
 	Watcher    *store.Watcher
 	Win        *mygo.Window
-	UICtx      *m.Context
+	uiCtx      atomic.Pointer[m.Context]
 	IconBitmap *m.Bitmap
 
 	// Core reactive state
@@ -152,6 +154,7 @@ type App struct {
 	SettingAgyExtraArgs *m.Signal[string]
 	SettingOSSEndpoint  *m.Signal[string]
 	SettingOSSBucket    *m.Signal[string]
+	SettingOSSPrefix    *m.Signal[string]
 	SettingOSSRegion    *m.Signal[string]
 	SettingOSSAK        *m.Signal[string]
 	SettingOSSSK        *m.Signal[string]
@@ -169,17 +172,18 @@ type App struct {
 	autoTicker    *time.Ticker
 	stopTicker    chan struct{}
 
-	// diskMu guards the last body content this app saw on disk, keyed by
-	// "<bookDir>/<fileName>". It is how an external edit is detected at save
-	// time instead of being overwritten blindly.
-	diskMu       sync.Mutex
-	diskBaseline map[string]string
+	// The revision belongs to the document loaded into the editor.
+	editorBook, editorFile, editorRevision string
 
 	// wsMu guards the workspace root the fsnotify goroutine compares paths
 	// against. The UI thread may change the workspace at runtime, so the
 	// watcher may not read the repo field directly.
 	wsMu   sync.Mutex
 	wsRoot string
+
+	syncRunning       bool
+	updateDownloading bool
+	localWrites       sync.Mutex
 
 	// historyDiffMu caches the history dialog diff so a repaint (scroll, hover,
 	// any signal read) does not recompute it. Keyed by snapshot ID plus both
@@ -188,10 +192,8 @@ type App struct {
 	historyDiffKey   string
 	historyDiffValue []editor.DiffSegment
 
-	// aiCancel cancels the AI call in flight, if any, so switching chapters or
-	// pressing 取消 stops it instead of streaming into a stale panel.
-	aiMu     sync.Mutex
-	aiCancel context.CancelFunc
+	aiMu      sync.Mutex
+	aiCurrent *aiCall
 
 	// pendingNav is the navigation waiting on the unsaved-changes prompt.
 	pendingNavMu sync.Mutex
@@ -202,37 +204,60 @@ type App struct {
 	bookStats   map[string]BookStats
 }
 
-// startAICall registers a cancellable AI request. The returned stop must be
-// called by the caller when the request finishes.
-func (a *App) startAICall() (context.Context, context.CancelFunc) {
+type aiCall struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	book    string
+	chapter string
+	file    string
+}
+
+func (a *App) startAICall() *aiCall {
+	a.CancelAICall()
 	ctx, cancel := context.WithCancel(context.Background())
-	a.aiMu.Lock()
-	if a.aiCancel != nil {
-		a.aiCancel()
+	call := &aiCall{
+		ctx: ctx, cancel: cancel,
+		book: a.editorBook, chapter: a.ActiveChapterID.Peek(), file: a.editorFile,
 	}
-	a.aiCancel = cancel
+	a.aiMu.Lock()
+	a.aiCurrent = call
 	a.aiMu.Unlock()
-	return ctx, cancel
+	return call
 }
 
-// finishAICall clears the registration if it still belongs to cancel.
-func (a *App) finishAICall(cancel context.CancelFunc) {
+func (a *App) finishAICall(call *aiCall) {
 	a.aiMu.Lock()
-	if a.aiCancel != nil {
-		a.aiCancel = nil
+	if a.aiCurrent == call {
+		a.aiCurrent = nil
 	}
 	a.aiMu.Unlock()
-	cancel()
+	call.cancel()
 }
 
-// CancelAICall aborts the AI request in flight, if any.
+func (a *App) postAI(call *aiCall, done bool, apply func()) {
+	a.postUI(func() {
+		if done {
+			defer a.finishAICall(call)
+		}
+		a.aiMu.Lock()
+		active := a.aiCurrent == call
+		a.aiMu.Unlock()
+		if active && call.ctx.Err() == nil && call.book == a.editorBook &&
+			call.chapter == a.ActiveChapterID.Peek() && call.file == a.editorFile {
+			apply()
+		}
+	})
+}
+
 func (a *App) CancelAICall() {
 	a.aiMu.Lock()
-	cancel := a.aiCancel
-	a.aiCancel = nil
+	call := a.aiCurrent
+	a.aiCurrent = nil
 	a.aiMu.Unlock()
-	if cancel != nil {
-		cancel()
+	if call != nil {
+		call.cancel()
+		a.ReviewBusy.Set(false)
+		a.AIQuickBusy.Set(false)
 	}
 }
 
@@ -260,44 +285,9 @@ func NotifyExternalChange(path string) {
 	}
 }
 
-func baselineKey(bookDir, fileName string) string {
-	return bookDir + "/" + fileName
-}
-
 func sumBody(body string) string {
 	sum := sha256.Sum256([]byte(body))
 	return hex.EncodeToString(sum[:])
-}
-
-// rememberDiskBodies records what is currently on disk for every chapter of a book.
-func (a *App) rememberDiskBodies(bookDir string, chapters []*model.Chapter) {
-	a.diskMu.Lock()
-	defer a.diskMu.Unlock()
-	if a.diskBaseline == nil {
-		a.diskBaseline = make(map[string]string)
-	}
-	for _, ch := range chapters {
-		if ch == nil || ch.FileName == "" {
-			continue
-		}
-		a.diskBaseline[baselineKey(bookDir, ch.FileName)] = sumBody(ch.Body)
-	}
-}
-
-func (a *App) diskBaselineOf(bookDir, fileName string) (string, bool) {
-	a.diskMu.Lock()
-	defer a.diskMu.Unlock()
-	v, ok := a.diskBaseline[baselineKey(bookDir, fileName)]
-	return v, ok
-}
-
-func (a *App) setDiskBaseline(bookDir, fileName, body string) {
-	a.diskMu.Lock()
-	defer a.diskMu.Unlock()
-	if a.diskBaseline == nil {
-		a.diskBaseline = make(map[string]string)
-	}
-	a.diskBaseline[baselineKey(bookDir, fileName)] = sumBody(body)
 }
 
 // handleExternalChange reacts to a file written by another program (an editor,
@@ -321,99 +311,58 @@ func (a *App) handleExternalChange(path string) {
 	bookDir := parts[0]
 	// In a running window this hops to the UI thread; a headless App (tests,
 	// future CLI) has no thread to hop to and applies it inline.
-	a.postUI(func() { a.applyExternalChange(bookDir, path) })
+	a.postUI(func() {
+		if a.Repo.WorkspaceDir == root {
+			a.applyExternalChange(bookDir)
+		}
+	})
 }
 
-func (a *App) applyExternalChange(bookDir, path string) {
-	if a.Index != nil {
-		_ = a.Index.Rebuild(a.Repo, bookDir)
-	}
-	// Book list changed (new or removed novel directory).
+func (a *App) applyExternalChange(bookDir string) {
 	if err := a.refreshBooks(); err != nil {
 		return
+	}
+	if a.Index != nil {
+		if _, err := a.Repo.LoadBook(bookDir); errors.Is(err, os.ErrNotExist) {
+			_ = a.Index.DeleteBook(bookDir)
+		} else {
+			_ = a.Index.Rebuild(a.Repo, bookDir)
+		}
 	}
 	if a.CurrentBookDir.Peek() != bookDir {
 		return
 	}
 	book := a.currentBook()
 	if book == nil {
+		a.toast("当前小说已被外部移除，编辑内容仍保留在窗口中")
 		return
 	}
 	chapters, err := a.Repo.LoadChapters(book)
 	if err != nil {
 		return
 	}
-	activeID := a.ActiveChapterID.Peek()
-	var active *model.Chapter
-	for _, ch := range chapters {
-		if ch.ID == activeID {
-			active = ch
-			break
-		}
-	}
-	// Chapters that appeared or vanished must show up in the sidebar.
 	a.Chapters.Set(chapters)
-	a.rememberDiskBodies(bookDir, chapters)
-
-	if active == nil {
+	active := a.currentChapter()
+	if active == nil || active.FileName != a.editorFile {
+		if a.editorFile != "" {
+			a.toast("当前章节已被外部移除，编辑内容仍保留在窗口中")
+		}
+		return
+	}
+	if active.DiskRevision == a.editorRevision {
 		return
 	}
 	if a.Dirty.Peek() {
-		// The user has unsaved text: keep it, and let SaveCurrentChapter
-		// notice the disk divergence and write a conflict copy.
-		a.toast("检测到磁盘上的章节被外部修改；当前未保存内容将保留，保存时会生成冲突副本")
+		a.toast("检测到外部修改，保存时会保留磁盘版本")
 		return
 	}
-	a.activeChapterIDStillValid(active, chapters)
-	a.Bridge.LoadMarkdown(active.Body)
-	a.ChapterTitle.Set(active.Title)
-	a.ChapterSummary.Set(active.Summary)
-	a.ChapterStatus.Set(string(active.Status))
-	a.Dirty.Set(false)
-	a.recomputeWordCount()
-	a.refreshSnapshotCount()
+	a.showChapter(active)
 }
 
-func (a *App) activeChapterIDStillValid(active *model.Chapter, chapters []*model.Chapter) {
-	if active == nil {
-		return
-	}
-	for _, ch := range chapters {
-		if ch.ID == active.ID {
-			a.ActiveChapterID.Set(ch.ID)
-			return
-		}
-	}
-}
-
-// readDiskBody returns the body currently stored in a chapter file.
-func (a *App) readDiskBody(bookDir, fileName string) (string, bool) {
-	raw, err := os.ReadFile(filepath.Join(a.Repo.BookDir(bookDir), "chapters", fileName))
-	if err != nil {
-		return "", false
-	}
-	_, body, _ := store.ParseFrontmatter(string(raw))
-	return body, true
-}
-
-// backupExternalBody keeps a chapter body that another program wrote while the
-// user was editing, so saving cannot destroy it.
-func (a *App) backupExternalBody(bookDir, fileName, body string) (string, error) {
-	stem := strings.TrimSuffix(fileName, filepath.Ext(fileName))
-	stamp := time.Now().Format("20060102-150405")
-	name := fmt.Sprintf("%s.conflict-%s%s", stem, stamp, filepath.Ext(fileName))
-	for seq := 1; seq < 1000; seq++ {
-		full := filepath.Join(a.Repo.BookDir(bookDir), "chapters", name)
-		if _, err := os.Stat(full); errors.Is(err, os.ErrNotExist) {
-			break
-		}
-		name = fmt.Sprintf("%s.conflict-%s-%d%s", stem, stamp, seq, filepath.Ext(fileName))
-	}
-	ch := &model.Chapter{FileName: name, Body: body}
-	if err := a.Repo.SaveChapter(bookDir, ch); err != nil {
-		return "", err
-	}
-	return name, nil
+func (a *App) backupExternalChapter(bookDir, fileName string, raw []byte) error {
+	ext := filepath.Ext(fileName)
+	name := strings.TrimSuffix(fileName, ext) + ".conflict-" + rand.Text() + ext
+	return a.Repo.WriteFileAtomic(filepath.Join(a.Repo.BookDir(bookDir), "chapters", name), raw)
 }
 
 func NewApp(cfg *config.Config, cfgPath string, repo *store.FSRepo, idx *store.SQLiteIndex, watcher *store.Watcher) (*App, error) {
@@ -446,7 +395,7 @@ func NewApp(cfg *config.Config, cfgPath string, repo *store.FSRepo, idx *store.S
 		Cfg:                 cfg,
 		CfgPath:             cfgPath,
 		Repo:                repo,
-		Snaps:               store.NewSnapshotStore(cfg.WorkspaceDir, cfg.MaxSnapshots),
+		Snaps:               store.NewBookHistory(cfg.WorkspaceDir, cfg.MaxSnapshots),
 		Index:               idx,
 		Watcher:             watcher,
 		IconBitmap:          iconBmp,
@@ -536,6 +485,7 @@ func NewApp(cfg *config.Config, cfgPath string, repo *store.FSRepo, idx *store.S
 		SettingAgyExtraArgs: m.NewSignal(strings.Join(cfg.AI.AgyCLI.ExtraArgs, " ")),
 		SettingOSSEndpoint:  m.NewSignal(cfg.Sync.OSS.Endpoint),
 		SettingOSSBucket:    m.NewSignal(cfg.Sync.OSS.Bucket),
+		SettingOSSPrefix:    m.NewSignal(cfg.Sync.OSS.Prefix),
 		SettingOSSRegion:    m.NewSignal(cfg.Sync.OSS.Region),
 		SettingOSSAK:        m.NewSignal(cfg.Sync.OSS.AccessKeyID),
 		SettingOSSSK:        m.NewSignal(cfg.Sync.OSS.AccessKeySecret),
@@ -563,10 +513,6 @@ func (a *App) currentBook() *model.Book {
 			return b
 		}
 	}
-	books := a.Books.Peek()
-	if len(books) > 0 {
-		return books[0]
-	}
 	return nil
 }
 
@@ -576,10 +522,6 @@ func (a *App) currentChapter() *model.Chapter {
 		if ch.ID == id {
 			return ch
 		}
-	}
-	chs := a.Chapters.Peek()
-	if len(chs) > 0 {
-		return chs[0]
 	}
 	return nil
 }
@@ -626,6 +568,8 @@ func (a *App) bookStat(dirName string) BookStats {
 	return a.bookStats[dirName]
 }
 func (a *App) clearBookState() {
+	a.CancelAICall()
+	a.ReviewSession = nil
 	a.CurrentBookDir.Set("")
 	a.CurrentBookName.Set("")
 	a.Chapters.Set(nil)
@@ -634,6 +578,7 @@ func (a *App) clearBookState() {
 	a.Foreshadows.Set(nil)
 	a.Timeline.Set(nil)
 	a.ActiveChapterID.Set("")
+	a.editorBook, a.editorFile, a.editorRevision = "", "", ""
 	a.ChapterTitle.Set("")
 	a.ChapterSummary.Set("")
 	a.ChapterStatus.Set(string(model.ChapterDrafting))
@@ -645,47 +590,74 @@ func (a *App) clearBookState() {
 	a.recomputeWordCount()
 }
 
+type loadedBook struct {
+	book        *model.Book
+	chapters    []*model.Chapter
+	broken      []string
+	chars       []*model.Character
+	worlds      []*model.WorldEntry
+	foreshadows []model.Foreshadowing
+	timeline    []model.TimelineEvent
+}
+
+func readBook(repo *store.FSRepo, dirName string) (*loadedBook, error) {
+	book, err := repo.LoadBook(dirName)
+	if err != nil {
+		return nil, err
+	}
+	chapters, broken, err := repo.LoadChaptersReported(book)
+	if err != nil {
+		return nil, err
+	}
+	chars, err := repo.LoadCharacters(dirName)
+	if err != nil {
+		return nil, err
+	}
+	worlds, err := repo.LoadWorldEntries(dirName)
+	if err != nil {
+		return nil, err
+	}
+	fss, err := repo.LoadForeshadowing(dirName)
+	if err != nil {
+		return nil, err
+	}
+	tl, err := repo.LoadTimeline(dirName)
+	if err != nil {
+		return nil, err
+	}
+
+	return &loadedBook{book, chapters, broken, chars, worlds, fss, tl}, nil
+}
+
 func (a *App) loadBook(dirName string) error {
 	if dirName == "" {
 		a.clearBookState()
 		return nil
 	}
-	book, err := a.Repo.LoadBook(dirName)
+	loaded, err := readBook(a.Repo, dirName)
 	if err != nil {
 		return err
 	}
-	chapters, broken, err := a.Repo.LoadChaptersReported(book)
-	if err != nil {
-		return err
-	}
-	if len(broken) > 0 {
-		a.toast(fmt.Sprintf("有 %d 个章节文件元数据损坏、已跳过：%s", len(broken), strings.Join(broken, "、")))
-	}
-	chars, err := a.Repo.LoadCharacters(dirName)
-	if err != nil {
-		return err
-	}
-	worlds, err := a.Repo.LoadWorldEntries(dirName)
-	if err != nil {
-		return err
-	}
-	fss, err := a.Repo.LoadForeshadowing(dirName)
-	if err != nil {
-		return err
-	}
-	tl, err := a.Repo.LoadTimeline(dirName)
-	if err != nil {
-		return err
-	}
+	a.showBook(loaded)
+	return nil
+}
 
+func (a *App) showBook(loaded *loadedBook) {
+	a.CancelAICall()
+	a.ReviewSession = nil
+	a.ReviewOpen.Set(false)
+	dirName := loaded.book.DirName
+	chapters := loaded.chapters
+	if len(loaded.broken) > 0 {
+		a.toast(fmt.Sprintf("有 %d 个章节文件无法读取、已跳过：%s", len(loaded.broken), strings.Join(loaded.broken, "、")))
+	}
 	a.CurrentBookDir.Set(dirName)
-	a.CurrentBookName.Set(book.Title)
+	a.CurrentBookName.Set(loaded.book.Title)
 	a.Chapters.Set(chapters)
-	a.Characters.Set(chars)
-	a.WorldEntries.Set(worlds)
-	a.Foreshadows.Set(fss)
-	a.Timeline.Set(tl)
-	a.rememberDiskBodies(dirName, chapters)
+	a.Characters.Set(loaded.chars)
+	a.WorldEntries.Set(loaded.worlds)
+	a.Foreshadows.Set(loaded.foreshadows)
+	a.Timeline.Set(loaded.timeline)
 
 	if a.Index != nil {
 		_ = a.Index.Rebuild(a.Repo, dirName)
@@ -694,13 +666,13 @@ func (a *App) loadBook(dirName string) error {
 		a.selectChapter(chapters[len(chapters)-1].ID, false)
 	} else {
 		a.ActiveChapterID.Set("")
+		a.editorBook, a.editorFile, a.editorRevision = "", "", ""
 		a.ChapterTitle.Set("")
 		a.ChapterSummary.Set("")
 		a.Bridge.LoadMarkdown("")
 		a.Dirty.Set(false)
 		a.recomputeWordCount()
 	}
-	return nil
 }
 func (a *App) selectBookByTitle(title string) {
 	for _, b := range a.Books.Peek() {
@@ -722,16 +694,30 @@ func (a *App) OpenBook(dirName string) {
 			a.toast("打开小说失败: " + err.Error())
 		}
 	}
+	a.leaveDraft("切换书籍自动保存", open)
+}
+
+func (a *App) leaveDraft(reason string, action func()) {
+	if a.CanCloseEditor(reason, action) {
+		action()
+	}
+}
+
+// CanCloseEditor lets a native close or quit event be canceled while a draft
+// still needs to be saved or the user is choosing what to do with it.
+func (a *App) CanCloseEditor(reason string, retry func()) bool {
 	if !a.Dirty.Peek() {
-		open()
-		return
+		return true
 	}
 	if a.Cfg.SaveMode == config.SaveModeManualOnly {
-		a.askUnsaved(open)
-		return
+		a.askUnsaved(retry)
+		return false
 	}
-	a.SaveCurrentChapter("切换书籍自动保存")
-	open()
+	if a.SaveCurrentChapter(reason) {
+		return true
+	}
+	a.askUnsaved(retry)
+	return false
 }
 
 // askUnsaved stops a navigation that would discard unsaved text in manual-only
@@ -753,12 +739,28 @@ func (a *App) ResolveUnsaved(choice string) {
 	a.UnsavedOpen.Set(false)
 	switch choice {
 	case "save":
-		a.SaveCurrentChapter("切换前手动保存")
+		if !a.SaveCurrentChapter("切换前手动保存") {
+			a.askUnsaved(action)
+			return
+		}
+		if action != nil {
+			action()
+		}
+	case "recover":
+		if err := a.recoverDraft(); err != nil {
+			a.toast("无法另存草稿: " + err.Error())
+			a.askUnsaved(action)
+			return
+		}
+		a.Dirty.Set(false)
 		if action != nil {
 			action()
 		}
 	case "discard":
 		a.Dirty.Set(false)
+		if ch := a.currentChapter(); ch != nil && ch.FileName == a.editorFile {
+			a.showChapter(ch)
+		}
 		if action != nil {
 			action()
 		}
@@ -770,13 +772,46 @@ func (a *App) ResolveUnsaved(choice string) {
 	}
 }
 
-func (a *App) selectChapter(chapterID string, savePrevious bool) {
-	if savePrevious && a.Dirty.Peek() {
-		if a.Cfg.SaveMode == config.SaveModeManualOnly {
-			a.askUnsaved(func() { a.selectChapter(chapterID, false) })
-			return
+func (a *App) recoverDraft() error {
+	settings := a.CfgPath
+	if settings == "" {
+		var err error
+		settings, err = config.UserConfigPath()
+		if err != nil {
+			return err
 		}
-		a.SaveCurrentChapter("关闭章节页自动保存")
+	}
+	dir := filepath.Join(filepath.Dir(settings), "recovered-drafts")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	draft := model.Chapter{
+		ID:      a.ActiveChapterID.Peek(),
+		Title:   a.ChapterTitle.Peek(),
+		Summary: a.ChapterSummary.Peek(),
+		Status:  model.ChapterStatus(a.ChapterStatus.Peek()),
+	}
+	data, err := store.FormatFrontmatter(draft, a.Bridge.Markdown())
+	if err != nil {
+		return err
+	}
+	name := time.Now().Format("20060102-150405") + "-" + rand.Text() + ".md"
+	if err := store.WriteRootAtomic(root, name, data, nil); err != nil {
+		return err
+	}
+	a.toast("草稿已另存到 " + filepath.Join(dir, name))
+	return nil
+}
+
+func (a *App) selectChapter(chapterID string, savePrevious bool) {
+	if savePrevious {
+		a.leaveDraft("关闭章节页自动保存", func() { a.selectChapter(chapterID, false) })
+		return
 	}
 	var target *model.Chapter
 	for _, ch := range a.Chapters.Peek() {
@@ -788,9 +823,23 @@ func (a *App) selectChapter(chapterID string, savePrevious bool) {
 	if target == nil {
 		return
 	}
-	// A review still streaming for the previous chapter must not land in the
-	// new one.
+	a.showChapter(target)
+}
+
+func (a *App) showChapter(target *model.Chapter) {
 	a.CancelAICall()
+	a.ReviewSession = nil
+	a.editorBook, a.editorFile, a.editorRevision = a.CurrentBookDir.Peek(), target.FileName, target.DiskRevision
+	if book := a.currentBook(); book != nil {
+		duplicateBook := slices.ContainsFunc(a.Books.Peek(), func(other *model.Book) bool {
+			return other.DirName != book.DirName && other.ID == book.ID
+		})
+		if !duplicateBook {
+			if err := a.Snaps.ImportLegacy(book.DirName, target.FileName, book.ID, target.ID); err != nil {
+				a.toast("无法导入旧版历史副本: " + err.Error())
+			}
+		}
+	}
 	a.ReviewBusy.Set(false)
 	a.ActiveChapterID.Set(target.ID)
 	a.ChapterTitle.Set(target.Title)
@@ -816,7 +865,7 @@ func (a *App) refreshSnapshotCount() {
 		a.HistoryList.Set(nil)
 		return
 	}
-	list, err := a.Snaps.List(book.ID, ch.ID)
+	list, err := a.Snaps.List(book.DirName, ch.FileName)
 	if err == nil {
 		a.SnapshotCount.Set(len(list))
 		a.HistoryList.Set(list)
@@ -825,42 +874,47 @@ func (a *App) refreshSnapshotCount() {
 
 // SaveCurrentChapter writes the active chapter Markdown atomically and creates
 // a gzip history snapshot if content changed.
-func (a *App) SaveCurrentChapter(reason string) {
+func (a *App) SaveCurrentChapter(reason string) bool {
+	a.localWrites.Lock()
+	defer a.localWrites.Unlock()
 	book := a.currentBook()
 	ch := a.currentChapter()
-	if book == nil || ch == nil {
-		return
+	if book == nil || ch == nil || book.DirName != a.editorBook || ch.FileName != a.editorFile || a.editorRevision == "" {
+		if a.Dirty.Peek() {
+			a.toast("保存中止：当前章节文件已移除或更换，未保存内容仍在编辑器中")
+		}
+		return false
 	}
-	ch.Title = strings.TrimSpace(a.ChapterTitle.Peek())
-	if ch.Title == "" {
-		ch.Title = ch.ID
+	draft := *ch
+	draft.Title = strings.TrimSpace(a.ChapterTitle.Peek())
+	if draft.Title == "" {
+		draft.Title = draft.ID
 	}
-	ch.Summary = strings.TrimSpace(a.ChapterSummary.Peek())
-	ch.Status = model.ChapterStatus(a.ChapterStatus.Peek())
-	ch.Body = a.Bridge.Markdown()
+	draft.Summary = strings.TrimSpace(a.ChapterSummary.Peek())
+	draft.Status = model.ChapterStatus(a.ChapterStatus.Peek())
+	draft.Body = a.Bridge.Markdown()
 
-	// If another program changed this file since we last read or wrote it,
-	// keep its version as a conflict copy before our write replaces it.
-	if base, ok := a.diskBaselineOf(book.DirName, ch.FileName); ok {
-		if diskBody, read := a.readDiskBody(book.DirName, ch.FileName); read {
-			if sumBody(diskBody) != base && sumBody(diskBody) != sumBody(ch.Body) {
-				name, err := a.backupExternalBody(book.DirName, ch.FileName, diskBody)
-				if err != nil {
-					a.toast("保存中止：磁盘版本无法备份（" + err.Error() + "）")
-					return
-				}
-				a.toast("检测到外部修改，已保留冲突副本 " + name)
-			}
+	raw, err := a.Repo.ReadChapterRaw(book.DirName, draft.FileName)
+	if err != nil {
+		a.toast("无法读取当前章节，未保存内容仍在编辑器中: " + err.Error())
+		return false
+	}
+	revision := store.Revision(raw)
+	externalEdit := revision != a.editorRevision
+	if externalEdit {
+		if err := a.backupExternalChapter(book.DirName, draft.FileName, raw); err != nil {
+			a.toast("保存中止：磁盘版本无法备份: " + err.Error())
+			return false
 		}
 	}
-
-	if err := a.Repo.SaveChapter(book.DirName, ch); err != nil {
+	if err := a.Repo.SaveChapterIfVersion(book.DirName, &draft, revision); err != nil {
 		a.toast("保存失败: " + err.Error())
-		return
+		return false
 	}
-	a.setDiskBaseline(book.DirName, ch.FileName, ch.Body)
-	_, created, err := a.Snaps.CreateIfChanged(book.ID, ch.ID, reason, ch.Body)
-	if err == nil && created {
+	*ch = draft
+	a.editorRevision = ch.DiskRevision
+	_, created, historyErr := a.Snaps.CreateIfChanged(book.DirName, ch.FileName, reason, ch.Body)
+	if created {
 		a.refreshSnapshotCount()
 	}
 	a.Bridge.MarkSaved()
@@ -869,7 +923,15 @@ func (a *App) SaveCurrentChapter(reason string) {
 	if a.Index != nil {
 		_ = a.Index.UpsertDoc(book.DirName+":"+ch.ID, book.DirName, store.KindChapter, ch.Title, ch.Summary+"\n"+ch.Body)
 	}
-	a.toast(fmt.Sprintf("已保存《%s》（%s）", ch.Title, reason))
+	switch {
+	case historyErr != nil:
+		a.toast("正文已保存，历史副本保存失败: " + historyErr.Error())
+	case externalEdit:
+		a.toast("正文已保存，已保留外部版本")
+	default:
+		a.toast(fmt.Sprintf("已保存《%s》（%s）", ch.Title, reason))
+	}
+	return true
 }
 
 func (a *App) StartAutoSaveTimer() {
@@ -912,6 +974,7 @@ func (a *App) StartAutoSaveTimer() {
 }
 
 func (a *App) StopBackground() {
+	a.CancelAICall()
 	a.tickerMu.Lock()
 	if a.stopTicker != nil {
 		close(a.stopTicker)
@@ -931,16 +994,16 @@ func (a *App) StopBackground() {
 }
 
 func (a *App) toast(msg string) {
-	if a.UICtx != nil {
-		a.UICtx.Toast(msg)
+	if uiCtx := a.uiCtx.Load(); uiCtx != nil {
+		uiCtx.Toast(msg)
 	}
 }
 
 // syncWindowThemeAndSource applies window themes and OS theme source without writing any UI signals,
 // so it is safe to invoke inside View().
 func (a *App) syncWindowThemeAndSource() {
-	if a.UICtx != nil {
-		a.UICtx.SetThemes(
+	if uiCtx := a.uiCtx.Load(); uiCtx != nil {
+		uiCtx.SetThemes(
 			theme.ToUIThemeWithTypography(theme.WarmStone, a.Cfg.UIFont, float32(a.Cfg.UIFontSize)),
 			theme.ToUIThemeWithTypography(theme.DarkLayered, a.Cfg.UIFont, float32(a.Cfg.UIFontSize)),
 		)
@@ -1049,7 +1112,9 @@ func (a *App) RunConflictCheck(selection string) {
 	if book == nil || ch == nil {
 		return
 	}
-	ch.Body = a.Bridge.Markdown()
+	draft := *ch
+	draft.Body = a.Bridge.Markdown()
+	ch = &draft
 	target := selection
 	start, end := 0, 0
 	if sel, st, en := a.Bridge.SelectedText(); sel != "" && target == "" {
@@ -1076,24 +1141,18 @@ func (a *App) RunConflictCheck(selection string) {
 	a.ReviewConflicts.Set(nil)
 	a.ReviewSegments.Set(nil)
 	a.ReviewProposed.Set("")
+	call := a.startAICall()
 	a.ReviewBusy.Set(true)
 	a.ReviewOpen.Set(true)
 
 	req := ai.BuildConflictCheckPrompt(bundle, ch, target)
-	ctx, cancel := a.startAICall()
 	go func() {
-		defer a.finishAICall(cancel)
 		var buf strings.Builder
-		err := prov.StreamChat(ctx, req, func(tok string) {
+		err := prov.StreamChat(call.ctx, req, func(tok string) {
 			buf.WriteString(tok)
 		})
-		a.postUI(func() {
+		a.postAI(call, true, func() {
 			a.ReviewBusy.Set(false)
-			if ctx.Err() != nil {
-				// Cancelled by the user or superseded by a new chapter: do not
-				// overwrite whatever the panel shows now.
-				return
-			}
 			if err != nil {
 				// No rewrite is invented locally: a hard-coded replacement only
 				// fits one demo chapter and would corrupt anyone else's prose.
@@ -1173,8 +1232,12 @@ func (a *App) AcceptReviewProposal() {
 		return
 	}
 	book := a.currentBook()
-	if book != nil {
-		_, _, _ = a.Snaps.CreateIfChanged(book.ID, ch.ID, "智能润色采纳前备份", currentMarkdown)
+	if book == nil || book.DirName != a.editorBook || ch.FileName != a.editorFile {
+		return
+	}
+	if _, _, err := a.Snaps.CreateIfChanged(book.DirName, ch.FileName, "智能润色采纳前备份", currentMarkdown); err != nil {
+		a.toast("采纳已中止：无法保存当前稿件的历史副本: " + err.Error())
+		return
 	}
 	if a.ReviewSession.Scope == editor.ReviewScopeDocument {
 		// A whole-chapter proposal is Markdown: parse it so formatting survives.
@@ -1211,10 +1274,13 @@ func (a *App) RunQuickAI() {
 	if prompt == "" {
 		return
 	}
-	ch.Body = a.Bridge.Markdown()
+	draft := *ch
+	draft.Body = a.Bridge.Markdown()
+	ch = &draft
 	bundle := ai.AssembleContext(book, a.Chapters.Peek(), ch, a.Characters.Peek(), a.WorldEntries.Peek(), a.Foreshadows.Peek(), prompt)
 	prov := a.activeProvider()
 
+	call := a.startAICall()
 	a.AIQuickBusy.Set(true)
 	a.AIQuickOutput.Set("")
 	req := ai.ChatRequest{
@@ -1222,19 +1288,14 @@ func (a *App) RunQuickAI() {
 		Messages:     []ai.ChatMessage{{Role: "user", Content: bundle.PromptText + "\n## 用户指令\n" + prompt}},
 		Temperature:  0.4,
 	}
-	ctx, cancel := a.startAICall()
 	go func() {
-		defer a.finishAICall(cancel)
-		err := prov.StreamChat(ctx, req, func(tok string) {
-			a.postUI(func() {
+		err := prov.StreamChat(call.ctx, req, func(tok string) {
+			a.postAI(call, false, func() {
 				a.AIQuickOutput.Update(func(v string) string { return v + tok })
 			})
 		})
-		a.postUI(func() {
+		a.postAI(call, true, func() {
 			a.AIQuickBusy.Set(false)
-			if ctx.Err() != nil {
-				return
-			}
 			if err != nil {
 				a.AIQuickOutput.Set("已拼装上下文：\n" + strings.Join(bundle.Pills, " · ") + "\n\n调用未完成：" + err.Error())
 			}
@@ -1248,21 +1309,19 @@ func (a *App) GenerateChapterSummary() {
 	if book == nil || ch == nil {
 		return
 	}
-	ch.Body = a.Bridge.Markdown()
+	draft := *ch
+	draft.Body = a.Bridge.Markdown()
+	ch = &draft
 	bundle := ai.AssembleContext(book, a.Chapters.Peek(), ch, a.Characters.Peek(), a.WorldEntries.Peek(), a.Foreshadows.Peek(), "")
 	prov := a.activeProvider()
 	req := ai.BuildChapterSummaryPrompt(bundle, ch)
 
 	a.toast("正在生成本章摘要...")
-	ctx, cancel := a.startAICall()
+	call := a.startAICall()
 	go func() {
-		defer a.finishAICall(cancel)
 		var sb strings.Builder
-		err := prov.StreamChat(ctx, req, func(tok string) { sb.WriteString(tok) })
-		a.postUI(func() {
-			if ctx.Err() != nil {
-				return
-			}
+		err := prov.StreamChat(call.ctx, req, func(tok string) { sb.WriteString(tok) })
+		a.postAI(call, true, func() {
 			if err != nil || strings.TrimSpace(sb.String()) == "" {
 				runes := []rune(strings.Join(strings.Fields(a.Bridge.PlainText()), ""))
 				if len(runes) > 48 {
@@ -1295,30 +1354,50 @@ func (a *App) RunSearch(query string) {
 }
 
 func (a *App) TriggerOSSSync() {
+	if a.syncRunning {
+		return
+	}
 	oss := a.Cfg.Sync.OSS
-	if oss.Endpoint == "" || oss.Bucket == "" || oss.AccessKeyID == "" || oss.AccessKeySecret == "" {
+	if oss.Endpoint == "" || oss.Bucket == "" || !syncpkg.ValidPrefix(oss.Prefix) || oss.AccessKeyID == "" || oss.AccessKeySecret == "" {
 		a.SyncStatus.Set("云同步未配置（前往系统配置）")
 		a.toast("请先在「系统配置」页面填写 OSS 参数并保存")
 		return
 	}
 	client := syncpkg.NewS3Client(oss.Endpoint, oss.Bucket, oss.Region, oss.AccessKeyID, oss.AccessKeySecret)
 	eng := syncpkg.NewEngine(a.Cfg.WorkspaceDir, client)
-	if a.Watcher != nil {
-		eng.OnWrite = a.Watcher.MarkSelfWrite
-	}
+	eng.Prefix = oss.Prefix
+	eng.LocalMu = &a.localWrites
+	a.syncRunning = true
 	a.SyncStatus.Set("同步中...")
 	go func() {
-		rep, err := eng.Sync(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		rep, err := eng.Sync(ctx)
 		a.postUI(func() {
+			a.syncRunning = false
+			a.Conflicts.Set(rep.Conflicts)
+			changed := make(map[string]bool)
+			for _, key := range rep.Downloaded {
+				book, _, _ := strings.Cut(key, "/")
+				changed[book] = true
+			}
+			for _, key := range rep.TrashedLocal {
+				book, _, _ := strings.Cut(key, "/")
+				changed[book] = true
+			}
+			for book := range changed {
+				a.applyExternalChange(book)
+			}
 			if err != nil {
 				a.SyncStatus.Set("同步失败")
 				a.toast("云同步出错: " + err.Error())
 				return
 			}
-			a.Conflicts.Set(rep.Conflicts)
 			if len(rep.Conflicts) > 0 {
 				a.SyncStatus.Set(fmt.Sprintf("⚠ %d 个冲突副本", len(rep.Conflicts)))
 				a.ConflictOpen.Set(true)
+			} else if len(rep.Skipped) > 0 {
+				a.SyncStatus.Set(fmt.Sprintf("同步完成，已跳过 %d 个非稿件对象", len(rep.Skipped)))
 			} else {
 				a.SyncStatus.Set(fmt.Sprintf("● 云端已同步 (↑%d ↓%d)", len(rep.Uploaded), len(rep.Downloaded)))
 			}
@@ -1350,15 +1429,22 @@ func (a *App) CheckForUpdates(autoDownload bool) {
 }
 
 func (a *App) DownloadUpdate(info *updater.ReleaseInfo) {
-	if info == nil {
+	if info == nil || a.updateDownloading {
 		return
 	}
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		a.UpdateStatus.Set("无法打开本机更新缓存: " + err.Error())
+		return
+	}
+	a.updateDownloading = true
 	up := updater.New(a.Cfg.Updater.GitHubRepo)
-	staging := filepath.Join(a.Cfg.WorkspaceDir, ".cache", "updates")
+	staging := filepath.Join(cache, "GoWrite", "updates")
 	a.UpdateStatus.Set("正在下载更新包 " + info.Version + "...")
 	go func() {
 		dest, err := up.DownloadToStaging(context.Background(), info, staging)
 		a.postUI(func() {
+			a.updateDownloading = false
 			if err != nil {
 				a.UpdateStatus.Set("下载失败: " + err.Error())
 				return
@@ -1370,8 +1456,8 @@ func (a *App) DownloadUpdate(info *updater.ReleaseInfo) {
 }
 
 func (a *App) postUI(fn func()) {
-	if a.UICtx != nil {
-		a.UICtx.Post(fn)
+	if uiCtx := a.uiCtx.Load(); uiCtx != nil {
+		uiCtx.Post(fn)
 	} else {
 		fn()
 	}
@@ -1422,6 +1508,10 @@ func (a *App) ConfirmMoveChapter() {
 }
 
 func (a *App) AddNewChapter() {
+	a.leaveDraft("新建章节前自动保存", a.addNewChapter)
+}
+
+func (a *App) addNewChapter() {
 	book := a.currentBook()
 	if book == nil || len(book.Volumes) == 0 {
 		return
@@ -1435,12 +1525,16 @@ func (a *App) AddNewChapter() {
 	chs, err := a.Repo.LoadChapters(book)
 	if err == nil {
 		a.Chapters.Set(chs)
-		a.selectChapter(ch.ID, true)
+		a.selectChapter(ch.ID, false)
 		a.ActiveView.Set(ViewEditor)
 	}
 }
 
 func (a *App) CreateNewBook() {
+	a.leaveDraft("新建小说前自动保存", a.createNewBook)
+}
+
+func (a *App) createNewBook() {
 	title := strings.TrimSpace(a.NewBookTitle.Peek())
 	if title == "" {
 		a.toast("请先填写小说名称")
@@ -1521,6 +1615,13 @@ func (a *App) AddVolumeToCurrentBook(volName string) {
 }
 
 func (a *App) ArchiveBookByDir(dirName string) {
+	if dirName == a.CurrentBookDir.Peek() && a.Dirty.Peek() {
+		a.leaveDraft("归档前自动保存", func() { a.ArchiveBookByDir(dirName) })
+		return
+	}
+	a.localWrites.Lock()
+	defer a.localWrites.Unlock()
+
 	if err := a.Repo.ArchiveBook(dirName); err != nil {
 		a.toast("归档失败: " + err.Error())
 		return
@@ -1542,25 +1643,32 @@ func (a *App) OpenDeleteBookDialog(b *model.Book) {
 // DeleteBookPermanently removes the selected novel together with its chapters,
 // wiki entries, timeline, full-text index rows and history snapshots.
 func (a *App) DeleteBookPermanently(dirName string) {
-	if dirName == "" {
+	if dirName == a.CurrentBookDir.Peek() && a.Dirty.Peek() {
+		a.leaveDraft("删除前自动保存", func() { a.DeleteBookPermanently(dirName) })
 		return
 	}
-	book, _ := a.Repo.LoadBook(dirName) // best effort: we only need the stable ID
-	snapshotKey := dirName
-	if book != nil && book.ID != "" {
-		snapshotKey = book.ID
+	a.localWrites.Lock()
+	defer a.localWrites.Unlock()
+
+	if dirName == "" {
+		return
 	}
 	if err := a.Repo.DeleteBook(dirName); err != nil {
 		a.toast("删除小说失败: " + err.Error())
 		return
 	}
+	var cleanupErr error
 	if a.Index != nil {
-		_ = a.Index.DeleteBook(dirName)
+		cleanupErr = a.Index.DeleteBook(dirName)
 	}
-	_ = a.Snaps.DeleteBook(snapshotKey)
+	cleanupErr = errors.Join(cleanupErr, a.Snaps.DeleteBook(dirName))
 	a.afterBookRemoved(dirName)
 	a.DeleteBookOpen.Set(false)
-	a.toast("已删除小说及其全部数据")
+	if cleanupErr != nil {
+		a.toast("小说已删除，索引或历史清理失败: " + cleanupErr.Error())
+		return
+	}
+	a.toast("已删除本地小说、索引与关联历史")
 }
 
 // afterBookRemoved refreshes the book list and switches to another novel or to
@@ -1593,41 +1701,46 @@ func (a *App) OpenWorkspace(newDir string) error {
 	if newDir == "" {
 		return errors.New("工作区目录不能为空")
 	}
-	if err := os.MkdirAll(newDir, 0o755); err != nil {
+	if a.Dirty.Peek() || a.syncRunning {
+		return errors.New("请先处理当前草稿或等待云同步完成")
+	}
+	if err := config.ValidateWorkspace(newDir, a.CfgPath); err != nil {
 		return err
 	}
-
-	// Stop the old watcher first: it points at the previous tree.
-	if a.Watcher != nil {
-		_ = a.Watcher.Close()
-		a.Watcher = nil
-	}
-	oldIndex := a.Index
-	a.Index = nil
-	if oldIndex != nil {
-		_ = oldIndex.Close()
-	}
-
-	a.Cfg.WorkspaceDir = newDir
-	a.Repo.WorkspaceDir = newDir
-	a.Snaps.WorkspaceDir = newDir
-	a.wsMu.Lock()
-	a.wsRoot = newDir
-	a.wsMu.Unlock()
-
-	if err := a.Repo.EnsureBootstrap(); err != nil {
+	repo := store.NewFSRepo(newDir)
+	if err := repo.EnsureBootstrap(); err != nil {
 		return err
 	}
 	idx, err := store.OpenSQLiteIndex(filepath.Join(newDir, ".cache", "index.db"))
 	if err != nil {
 		return err
 	}
-	a.Index = idx
-
-	books, err := a.Repo.ListBooks()
+	books, err := repo.ListBooks()
 	if err != nil {
+		_ = idx.Close()
 		return err
 	}
+	var first *loadedBook
+	if len(books) > 0 {
+		first, err = readBook(repo, books[0].DirName)
+		if err != nil {
+			_ = idx.Close()
+			return err
+		}
+	}
+	if a.Watcher != nil {
+		_ = a.Watcher.Close()
+		a.Watcher = nil
+	}
+	if a.Index != nil {
+		_ = a.Index.Close()
+	}
+	a.Cfg.WorkspaceDir = newDir
+	a.Repo, a.Index = repo, idx
+	a.Snaps.WorkspaceDir = newDir
+	a.wsMu.Lock()
+	a.wsRoot = newDir
+	a.wsMu.Unlock()
 	a.Books.Set(books)
 	a.HasBooks.Set(len(books) > 0)
 	a.refreshBookStats()
@@ -1646,10 +1759,11 @@ func (a *App) OpenWorkspace(newDir string) error {
 		a.Repo.OnWrite = watcher.MarkSelfWrite
 	}
 
-	if len(books) > 0 {
-		return a.loadBook(books[0].DirName)
+	if first != nil {
+		a.showBook(first)
+	} else {
+		a.clearBookState()
 	}
-	a.clearBookState()
 	return nil
 }
 
@@ -1669,9 +1783,19 @@ func (a *App) ExportConfigTemplate() {
 // to the per-user configuration directory path (outside Git and OSS workspace).
 func (a *App) SaveAppConfig() {
 	newWS := strings.TrimSpace(a.SettingWorkspace.Peek())
-	wsChanged := newWS != "" && newWS != a.Cfg.WorkspaceDir
-	if newWS != "" {
-		a.Cfg.WorkspaceDir = newWS
+	if newWS != "" && newWS != a.Cfg.WorkspaceDir {
+		if a.syncRunning {
+			a.toast("请等待当前工作区同步完成")
+			return
+		}
+		if a.Dirty.Peek() {
+			a.leaveDraft("切换工作区前自动保存", a.SaveAppConfig)
+			return
+		}
+		if err := a.OpenWorkspace(newWS); err != nil {
+			a.toast("切换工作区失败: " + err.Error())
+			return
+		}
 	}
 	a.Cfg.SaveMode = labelToSaveMode(a.SettingSaveMode.Peek())
 	if sec, err := strconv.Atoi(strings.TrimSpace(a.SettingIntervalSec.Peek())); err == nil {
@@ -1700,6 +1824,7 @@ func (a *App) SaveAppConfig() {
 
 	a.Cfg.Sync.OSS.Endpoint = strings.TrimSpace(a.SettingOSSEndpoint.Peek())
 	a.Cfg.Sync.OSS.Bucket = strings.TrimSpace(a.SettingOSSBucket.Peek())
+	a.Cfg.Sync.OSS.Prefix = strings.TrimSpace(a.SettingOSSPrefix.Peek())
 	a.Cfg.Sync.OSS.Region = strings.TrimSpace(a.SettingOSSRegion.Peek())
 	a.Cfg.Sync.OSS.AccessKeyID = strings.TrimSpace(a.SettingOSSAK.Peek())
 	a.Cfg.Sync.OSS.AccessKeySecret = strings.TrimSpace(a.SettingOSSSK.Peek())
@@ -1723,13 +1848,6 @@ func (a *App) SaveAppConfig() {
 	a.Snaps.MaxSnapshots = a.Cfg.MaxSnapshots
 	a.applyUITypography()
 	a.StartAutoSaveTimer()
-
-	if wsChanged {
-		if err := a.OpenWorkspace(a.Cfg.WorkspaceDir); err != nil {
-			a.toast("切换工作区失败: " + err.Error())
-			return
-		}
-	}
 
 	a.toast("配置已保存至用户目录：" + a.CfgPath)
 }
@@ -1756,7 +1874,7 @@ func (a *App) RestoreSnapshot(snapID string) {
 	if book == nil || ch == nil {
 		return
 	}
-	content, err := a.Snaps.Restore(book.ID, ch.ID, snapID, a.Bridge.Markdown())
+	content, err := a.Snaps.Restore(book.DirName, ch.FileName, snapID, a.Bridge.Markdown())
 	if err != nil {
 		a.toast("恢复失败: " + err.Error())
 		return
@@ -1808,7 +1926,7 @@ func (a *App) SaveExportToFile(format store.ExportFormat) {
 	content := store.ExportBook(book, a.Chapters.Peek(), format)
 	name := exportFileName(book.Title, format)
 
-	if a.Win == nil || a.UICtx == nil {
+	if a.Win == nil || a.uiCtx.Load() == nil {
 		// Headless (tests, CLI): write to the workspace with a sanitized name.
 		outPath := filepath.Join(a.Cfg.WorkspaceDir, name)
 		if err := os.WriteFile(outPath, []byte(content), 0o644); err != nil {

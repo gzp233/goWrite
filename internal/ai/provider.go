@@ -9,6 +9,8 @@ import (
 // hung CLI left the review spinner running forever and leaked a goroutine.
 const DefaultRequestTimeout = 120 * time.Second
 
+const maxAIResponseBytes = 4 << 20
+
 type ChatMessage struct {
 	Role    string `json:"role"` // system | user | assistant
 	Content string `json:"content"`

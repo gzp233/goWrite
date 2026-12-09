@@ -124,3 +124,16 @@ func TestSaveNonSecretsStripsEveryCredential(t *testing.T) {
 		t.Fatalf("non-secret model name should be preserved:\n%s", raw)
 	}
 }
+
+func TestConfigCannotBeSavedInsideWorkspace(t *testing.T) {
+	cfg := Default()
+	cfg.WorkspaceDir = t.TempDir()
+	cfg.AI.DeepSeek.APIKey = "test-key"
+	name := filepath.Join(cfg.WorkspaceDir, "GoWrite", "config.yaml")
+	if err := cfg.Save(name); err == nil {
+		t.Fatal("expected overlapping workspace and config directories to be rejected")
+	}
+	if _, err := os.Stat(name); !os.IsNotExist(err) {
+		t.Fatalf("sensitive config was written to the workspace: %v", err)
+	}
+}

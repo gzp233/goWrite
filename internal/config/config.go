@@ -2,9 +2,12 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -57,6 +60,7 @@ type SyncConfig struct {
 type OSSConfig struct {
 	Endpoint        string `yaml:"endpoint"`
 	Bucket          string `yaml:"bucket"`
+	Prefix          string `yaml:"prefix"`
 	Region          string `yaml:"region"`
 	AccessKeyID     string `yaml:"access_key_id"`
 	AccessKeySecret string `yaml:"access_key_secret"`
@@ -210,6 +214,59 @@ func UserConfigPath() (string, error) {
 	return filepath.Join(dir, "GoWrite", "config.yaml"), nil
 }
 
+// ValidateWorkspace separates the synchronized tree from the settings directory
+// even when a user selects it through a symlink or a differently cased path.
+func ValidateWorkspace(workspace, settings string) error {
+	if settings == "" {
+		return nil
+	}
+	ws, err := canonicalPath(workspace)
+	if err != nil {
+		return err
+	}
+	cfg, err := canonicalPath(settings)
+	if err != nil {
+		return err
+	}
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		ws, cfg = strings.ToLower(ws), strings.ToLower(cfg)
+	}
+	dir := filepath.Dir(cfg)
+	// The legacy file may live directly in the project's current directory.
+	protected := dir
+	if filepath.Base(cfg) == "config.local.yaml" {
+		protected = cfg
+	}
+	inside := func(root, target string) bool {
+		rel, err := filepath.Rel(root, target)
+		return err == nil && filepath.IsLocal(rel)
+	}
+	if inside(ws, protected) || inside(protected, ws) {
+		return errors.New("工作区必须与保存密钥的配置目录分开")
+	}
+	return nil
+}
+
+func canonicalPath(name string) (string, error) {
+	abs, err := filepath.Abs(name)
+	if err != nil {
+		return "", err
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err == nil || !errors.Is(err, os.ErrNotExist) {
+		return real, err
+	}
+	parent := filepath.Dir(abs)
+	if parent == abs {
+		return "", err
+	}
+	real, err = canonicalPath(parent)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(real, filepath.Base(abs)), nil
+}
+
 // LoadOrInit loads configuration from userCfgPath if it exists.
 // Otherwise it migrates legacyLocalPath if present, or initializes defaults,
 // and writes the resulting config to userCfgPath automatically.
@@ -245,6 +302,9 @@ func LoadOrInit(userCfgPath, legacyLocalPath string) (*Config, error) {
 // It must only be called with the user config path, never inside the OSS-synced WorkspaceDir.
 func (c *Config) Save(path string) error {
 	c.Normalize()
+	if err := ValidateWorkspace(c.WorkspaceDir, path); err != nil {
+		return err
+	}
 	data, err := yaml.Marshal(c)
 	if err != nil {
 		return err
@@ -252,11 +312,16 @@ func (c *Config) Save(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".gowrite-config-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(data)
+	if err := errors.Join(writeErr, tmp.Close()); err != nil {
+		return fmt.Errorf("无法保存用户配置: %w", err)
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 // SaveNonSecrets writes only non-secret workspace preferences so API keys and OSS

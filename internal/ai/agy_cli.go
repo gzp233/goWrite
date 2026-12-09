@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"strings"
 )
@@ -80,20 +81,23 @@ func (p *AgyCLIProvider) StreamChat(ctx context.Context, req ChatRequest, onToke
 		return fmt.Errorf("start %s: %w", p.BinaryPath, err)
 	}
 
+	stopReading := context.AfterFunc(ctx, func() {
+		_ = stdout.Close()
+		_ = stderr.Close()
+	})
+	defer stopReading()
 	var errBuf strings.Builder
 	errDone := make(chan struct{})
 	go func() {
 		defer close(errDone)
-		sc := bufio.NewScanner(stderr)
-		for sc.Scan() {
-			errBuf.WriteString(sc.Text())
-			errBuf.WriteByte('\n')
-		}
+		_, _ = io.Copy(&errBuf, io.LimitReader(stderr, 4096))
+		_, _ = io.Copy(io.Discard, stderr)
 	}()
 
 	var streamed bool
 	var resultErr error
-	scanner := bufio.NewScanner(stdout)
+	limited := &io.LimitedReader{R: stdout, N: maxAIResponseBytes + 1}
+	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -116,7 +120,19 @@ func (p *AgyCLIProvider) StreamChat(ctx context.Context, req ChatRequest, onToke
 			onToken(ev.fallback)
 		}
 	}
+	scanErr := scanner.Err()
+	if limited.N == 0 || scanErr != nil {
+		cancel()
+	}
 	<-errDone
+	if limited.N == 0 {
+		_ = cmd.Wait()
+		return errors.New("AI 响应超过大小限制")
+	}
+	if scanErr != nil {
+		_ = cmd.Wait()
+		return scanErr
+	}
 
 	if waitErr := cmd.Wait(); waitErr != nil {
 		if resultErr != nil {

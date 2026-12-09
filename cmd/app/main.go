@@ -23,6 +23,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("load config: %v", err)
 	}
+	if err := config.ValidateWorkspace(cfg.WorkspaceDir, cfgPath); err != nil {
+		log.Fatal(err)
+	}
 
 	repo := store.NewFSRepo(cfg.WorkspaceDir)
 	if err := repo.EnsureBootstrap(); err != nil {
@@ -60,9 +63,10 @@ func main() {
 			mygo.App.Quit()
 		}
 	})
-	mygo.App.OnBeforeQuit(func(_ *mygo.QuitEvent) {
-		if app.Dirty.Peek() && cfg.SaveMode != config.SaveModeManualOnly {
-			app.SaveCurrentChapter("关闭软件自动保存")
+	mygo.App.OnBeforeQuit(func(event *mygo.QuitEvent) {
+		if !app.CanCloseEditor("关闭软件自动保存", mygo.App.Quit) {
+			event.PreventDefault()
+			return
 		}
 		app.StopBackground()
 	})
@@ -83,9 +87,9 @@ func main() {
 		if len(assets.AppIconPNG) > 0 {
 			_ = win.SetIcon(assets.AppIconPNG)
 		}
-		win.OnClose(func(_ *mygo.CloseEvent) {
-			if app.Dirty.Peek() && cfg.SaveMode != config.SaveModeManualOnly {
-				app.SaveCurrentChapter("关闭窗口自动保存")
+		win.OnClose(func(event *mygo.CloseEvent) {
+			if !app.CanCloseEditor("关闭窗口自动保存", func() { win.Close() }) {
+				event.PreventDefault()
 			}
 		})
 	})

@@ -2,190 +2,111 @@ package updater
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"io"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync/atomic"
 	"testing"
 )
 
-func TestDownloadVerifiesChecksumFromRelease(t *testing.T) {
-	payload := []byte("installer-bytes")
+func TestSignedUpdateDownload(t *testing.T) {
+	const tag = "v0.3.0"
+	const asset = "gowrite-0.3.0-arm64.dmg"
+	payload := []byte("installer bytes")
 	sum := sha256.Sum256(payload)
-	hexSum := hex.EncodeToString(sum[:])
-	assetName := "gowrite-0.3.0-darwin-arm64.dmg"
+	valid := "# GoWrite " + tag + "\n" + hex.EncodeToString(sum[:]) + "  " + asset + "\n"
+	for _, tc := range []struct {
+		name, servedManifest          string
+		signature, validPack, success bool
+	}{
+		{name: "verified installer", servedManifest: valid, signature: true, validPack: true, success: true},
+		{name: "changed installer", servedManifest: valid, signature: true},
+		{name: "changed checksum", servedManifest: valid + "# changed\n", signature: true, validPack: true},
+		{name: "missing signature", servedManifest: valid, validPack: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pub, private, err := ed25519.GenerateKey(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			signature := ed25519.Sign(private, []byte(valid))
+			var installerRequests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/repos/gzp233/goWrite/releases/latest":
+					base := "http://" + r.Host
+					assets := []map[string]string{
+						{"name": asset, "browser_download_url": base + "/installer"},
+						{"name": "SHA256SUMS-macOS.txt", "browser_download_url": base + "/sums"},
+					}
+					if tc.signature {
+						assets = append(assets, map[string]string{"name": "SHA256SUMS-macOS.txt.sig", "browser_download_url": base + "/signature"})
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": tag, "assets": assets})
+				case "/sums":
+					_, _ = fmt.Fprint(w, tc.servedManifest)
+				case "/signature":
+					_, _ = w.Write(signature)
+				case "/installer":
+					installerRequests.Add(1)
+					if tc.validPack {
+						_, _ = w.Write(payload)
+					} else {
+						_, _ = fmt.Fprint(w, "changed bytes")
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
 
-	mux := http.NewServeMux()
-	var srvURL string
-	mux.HandleFunc("/repos/gzp233/goWrite/releases/latest", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"tag_name": "v0.3.0",
-			"assets": []map[string]any{
-				{"name": assetName, "browser_download_url": srvURL + "/download/" + assetName},
-				{"name": "SHA256SUMS-macOS.txt", "browser_download_url": srvURL + "/sums"},
-			},
+			up := New("gzp233/goWrite")
+			up.APIBaseURL, up.GOOS, up.GOARCH = srv.URL, "darwin", "arm64"
+			up.verifyKey = pub
+			info, hasNew, err := up.Check(context.Background(), "v0.1.0")
+			if err != nil || !hasNew || info == nil || info.AssetName != asset {
+				t.Fatalf("Check: hasNew=%v info=%+v err=%v", hasNew, info, err)
+			}
+			stage := t.TempDir()
+			dest, err := up.DownloadToStaging(context.Background(), info, stage)
+			if tc.success {
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := os.ReadFile(dest)
+				if err != nil || string(got) != string(payload) {
+					t.Fatalf("bad staged installer: %q %v", got, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("expected verification failure")
+			}
+			if entries, err := os.ReadDir(stage); err != nil || len(entries) != 0 {
+				t.Fatalf("download failure left staged files: %v %v", entries, err)
+			}
+			if (tc.servedManifest != valid || !tc.signature) && installerRequests.Load() != 0 {
+				t.Fatal("installer requested before the manifest was verified")
+			}
 		})
-	})
-	mux.HandleFunc("/sums", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "<bogus>  some-other-file.zip\n"+hexSum+"  "+assetName+"\n")
-	})
-	mux.HandleFunc("/download/", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write(payload)
-	})
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	srvURL = srv.URL
-
-	up := New("gzp233/goWrite")
-	up.APIBaseURL = srv.URL
-	up.GOOS = "darwin"
-	up.GOARCH = "arm64"
-
-	info, hasNew, err := up.Check(context.Background(), "v0.1.0")
-	if err != nil || !hasNew {
-		t.Fatalf("Check: %v", err)
-	}
-	if len(info.ChecksumURLs) != 1 {
-		t.Fatalf("expected checksum asset discovered, got %+v", info.ChecksumURLs)
-	}
-	// SHA256 is unknown here: DownloadToStaging must fetch the checksum file.
-	if _, err := up.DownloadToStaging(context.Background(), info, t.TempDir()); err != nil {
-		t.Fatalf("DownloadToStaging should verify via SHA256SUMS: %v", err)
-	}
-}
-
-func TestDownloadRefusedWhenChecksumMissingOrWrong(t *testing.T) {
-	payload := []byte("installer-bytes")
-	mux := http.NewServeMux()
-	var srvURL string
-	mux.HandleFunc("/repos/gzp233/goWrite/releases/latest", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"tag_name": "v0.4.0",
-			"assets": []map[string]any{
-				{"name": "gowrite-0.4.0-darwin-arm64.dmg", "browser_download_url": srvURL + "/dl"},
-				{"name": "SHA256SUMS-macOS.txt", "browser_download_url": srvURL + "/sums"},
-			},
-		})
-	})
-	mux.HandleFunc("/sums", func(w http.ResponseWriter, r *http.Request) {
-		// Wrong hash for the asset.
-		_, _ = io.WriteString(w, "0000000000000000000000000000000000000000000000000000000000000000  gowrite-0.4.0-darwin-arm64.dmg\n")
-	})
-	mux.HandleFunc("/dl", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(payload) })
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	srvURL = srv.URL
-
-	up := New("gzp233/goWrite")
-	up.APIBaseURL = srv.URL
-	up.GOOS = "darwin"
-	up.GOARCH = "arm64"
-	info, hasNew, err := up.Check(context.Background(), "v0.1.0")
-	if err != nil || !hasNew {
-		t.Fatalf("Check: %v", err)
-	}
-	staging := t.TempDir()
-	if _, err := up.DownloadToStaging(context.Background(), info, staging); err == nil {
-		t.Fatalf("a checksum mismatch must fail the download")
-	}
-	entries, _ := os.ReadDir(staging)
-	if len(entries) != 0 {
-		t.Fatalf("nothing may be staged after a failed verification, got %v", entries)
-	}
-}
-
-func TestDownloadRefusedWithoutAnyChecksumAsset(t *testing.T) {
-	mux := http.NewServeMux()
-	var srvURL string
-	mux.HandleFunc("/repos/gzp233/goWrite/releases/latest", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"tag_name": "v0.5.0",
-			"assets": []map[string]any{
-				{"name": "gowrite-0.5.0-darwin-arm64.dmg", "browser_download_url": srvURL + "/dl"},
-			},
-		})
-	})
-	mux.HandleFunc("/dl", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("x")) })
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	srvURL = srv.URL
-
-	up := New("gzp233/goWrite")
-	up.APIBaseURL = srv.URL
-	up.GOOS = "darwin"
-	up.GOARCH = "arm64"
-	info, _, err := up.Check(context.Background(), "v0.1.0")
-	if err != nil || info == nil {
-		t.Fatalf("Check: %v info=%+v", err, info)
-	}
-	if _, err := up.DownloadToStaging(context.Background(), info, t.TempDir()); err == nil {
-		t.Fatalf("a release without checksums must not be downloaded unverified")
 	}
 }
 
 func TestIsNewerVersion(t *testing.T) {
 	if !IsNewerVersion("v0.2.0", "v0.1.0") {
-		t.Fatalf("expected v0.2.0 > v0.1.0")
+		t.Fatal("expected v0.2.0 > v0.1.0")
 	}
-	if IsNewerVersion("v0.1.0", "v0.1.0") {
-		t.Fatalf("equal version must not be newer")
-	}
-	if IsNewerVersion("v0.1.9", "v0.2.0") {
-		t.Fatalf("v0.1.9 must not be newer than v0.2.0")
+	if IsNewerVersion("v0.1.0", "v0.1.0") || IsNewerVersion("v0.1.9", "v0.2.0") {
+		t.Fatal("expected equal and older versions to be rejected")
 	}
 }
 
-func TestCheckAndDownloadVerified(t *testing.T) {
-	payload := []byte("fake-release-binary")
-	sum := sha256.Sum256(payload)
-	hexSum := hex.EncodeToString(sum[:])
-
-	var srvURL string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/repos/gzp233/goWrite/releases/latest":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"tag_name": "v0.2.0",
-				"body":     "Release notes",
-				"assets": []map[string]any{
-					{
-						"name":                 "goWrite-darwin-arm64.tar.gz",
-						"browser_download_url": srvURL + "/download/goWrite-darwin-arm64.tar.gz",
-					},
-				},
-			})
-		case "/download/goWrite-darwin-arm64.tar.gz":
-			_, _ = w.Write(payload)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-	srvURL = srv.URL
-
-	up := New("gzp233/goWrite")
-	up.APIBaseURL = srv.URL
-	up.GOOS = "darwin"
-	up.GOARCH = "arm64"
-
-	info, hasNew, err := up.Check(context.Background(), "v0.1.0")
-	if err != nil || !hasNew || info == nil {
-		t.Fatalf("Check failed: hasNew=%v err=%v", hasNew, err)
-	}
-	info.SHA256 = hexSum
-
-	dest, err := up.DownloadToStaging(context.Background(), info, t.TempDir())
-	if err != nil {
-		t.Fatalf("DownloadToStaging failed: %v", err)
-	}
-	got, err := os.ReadFile(dest)
-	if err != nil || string(got) != string(payload) {
-		t.Fatalf("downloaded payload mismatch: err=%v", err)
-	}
-
+func TestMatchPlatformInstaller(t *testing.T) {
 	// Verify mygo build installer naming match
 	dmgName, _ := matchPlatformAsset([]struct {
 		Name               string `json:"name"`

@@ -3,12 +3,12 @@ package store
 import (
 	"bytes"
 	"compress/gzip"
-	"crypto/sha256"
-	"encoding/hex"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,193 +18,301 @@ import (
 	"github.com/gzp233/goWrite/internal/model"
 )
 
-// SnapshotStore keeps full per-chapter history copies under .cache/snapshots/.
-// Each file is a gzip-compressed JSON record: the manuscript text is stored
-// whole (a chain of deltas would make one damaged file lose every later
-// version), but compression keeps a 10-version cap small, and Chinese text
-// would otherwise grow ~3x from JSON escaping alone.
+const maxSnapshotBytes = 64 << 20
+
 type SnapshotStore struct {
 	WorkspaceDir string
 	MaxSnapshots int
+	directory    string
 }
 
 func NewSnapshotStore(workspaceDir string, maxSnapshots int) *SnapshotStore {
+	return newSnapshotStore(workspaceDir, maxSnapshots, "snapshots")
+}
+
+func NewBookHistory(workspaceDir string, maxSnapshots int) *SnapshotStore {
+	return newSnapshotStore(workspaceDir, maxSnapshots, "book-history")
+}
+
+func newSnapshotStore(workspaceDir string, maxSnapshots int, directory string) *SnapshotStore {
 	if maxSnapshots <= 0 {
 		maxSnapshots = 10
 	}
-	return &SnapshotStore{WorkspaceDir: workspaceDir, MaxSnapshots: maxSnapshots}
+	return &SnapshotStore{WorkspaceDir: workspaceDir, MaxSnapshots: maxSnapshots, directory: directory}
 }
 
-func (s *SnapshotStore) chapterDir(bookID, chapterID string) string {
-	return filepath.Join(s.WorkspaceDir, ".cache", "snapshots", bookID, chapterID)
+// openDir rejects directory aliases so histories for different books cannot
+// share a directory through a symbolic link.
+func openDir(root *os.Root, name string, create bool) (*os.Root, error) {
+	if create {
+		if err := root.Mkdir(name, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+	}
+	info, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%s: 历史目录无效", name)
+	}
+	return root.OpenRoot(name)
 }
 
-func sumSHA256(content string) string {
-	h := sha256.Sum256([]byte(content))
-	return hex.EncodeToString(h[:])
+func (s *SnapshotStore) openBook(bookID string, create bool) (*os.Root, error) {
+	if !ValidComponent(bookID) {
+		return nil, fmt.Errorf("非法的小说历史目录：%q", bookID)
+	}
+	workspace, err := os.OpenRoot(s.WorkspaceDir)
+	if err != nil {
+		return nil, err
+	}
+	defer workspace.Close()
+	cache, err := openDir(workspace, ".cache", create)
+	if err != nil {
+		return nil, err
+	}
+	defer cache.Close()
+	history, err := openDir(cache, s.directory, create)
+	if err != nil {
+		return nil, err
+	}
+	defer history.Close()
+	return openDir(history, bookID, create)
 }
 
-// CreateIfChanged saves a new snapshot only if content differs from the latest snapshot.
-// Returns (snapshot, created, error).
+func (s *SnapshotStore) openChapter(bookID, chapterID string, create bool) (*os.Root, error) {
+	if !ValidComponent(chapterID) {
+		return nil, fmt.Errorf("非法的章节历史目录：%q", chapterID)
+	}
+	book, err := s.openBook(bookID, create)
+	if err != nil {
+		return nil, err
+	}
+	defer book.Close()
+	return openDir(book, chapterID, create)
+}
+
+// CreateIfChanged writes one compressed snapshot when the body has changed.
 func (s *SnapshotStore) CreateIfChanged(bookID, chapterID, reason, content string) (*model.Snapshot, bool, error) {
-	existing, err := s.List(bookID, chapterID)
+	root, err := s.openChapter(bookID, chapterID, true)
 	if err != nil {
 		return nil, false, err
 	}
-	hash := sumSHA256(content)
-	if len(existing) > 0 && existing[0].SHA256 == hash {
-		return &existing[0], false, nil
-	}
-
-	dir := s.chapterDir(bookID, chapterID)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	defer root.Close()
+	existing, err := listSnapshots(root)
+	if err != nil {
 		return nil, false, err
 	}
-
+	hash := Revision([]byte(content))
+	if len(existing) > 0 && existing[0].snapshot.SHA256 == hash {
+		return &existing[0].snapshot, false, nil
+	}
 	now := time.Now()
 	snap := model.Snapshot{
-		ID:        fmt.Sprintf("%d_%s", now.UnixNano(), hash[:8]),
+		ID:        fmt.Sprintf("%d_%s_%s", now.UnixNano(), hash[:8], rand.Text()),
 		ChapterID: chapterID,
 		CreatedAt: now.Format("2006-01-02 15:04:05"),
 		Reason:    reason,
 		SHA256:    hash,
 		Content:   content,
 	}
+	if err := writeSnapshot(root, snap); err != nil {
+		return nil, false, err
+	}
+
+	keep := max(1, s.MaxSnapshots) - 1
+	var pruneErr error
+	if keep < len(existing) {
+		for _, old := range existing[keep:] {
+			err := root.Remove(old.file)
+			if !errors.Is(err, os.ErrNotExist) {
+				pruneErr = errors.Join(pruneErr, err)
+			}
+		}
+	}
+	return &snap, true, pruneErr
+}
+
+func writeSnapshot(root *os.Root, snap model.Snapshot) error {
 	data, err := json.Marshal(snap)
 	if err != nil {
-		return nil, false, err
+		return err
 	}
-	path := filepath.Join(dir, snap.ID+".json.gz")
-	if err := writeGzipAtomic(path, data); err != nil {
-		return nil, false, err
+	if len(data) > maxSnapshotBytes {
+		return errors.New("历史副本超过大小限制")
 	}
-
-	if err := s.prune(bookID, chapterID); err != nil {
-		return &snap, true, err
+	var compressed bytes.Buffer
+	zw := gzip.NewWriter(&compressed)
+	_, err = zw.Write(data)
+	if err := errors.Join(err, zw.Close()); err != nil {
+		return err
 	}
-	return &snap, true, nil
+	if compressed.Len() > maxSnapshotBytes {
+		return errors.New("压缩后的历史副本超过大小限制")
+	}
+	return WriteRootAtomic(root, snap.ID+".json.gz", compressed.Bytes(), nil)
 }
 
-// writeGzipAtomic compresses data and renames it into place so a crash cannot
-// leave a half-written history file.
-func writeGzipAtomic(path string, data []byte) error {
-	tmp := path + ".tmp"
-	f, err := os.Create(tmp)
+type storedSnapshot struct {
+	file     string
+	snapshot model.Snapshot
+}
+
+func listSnapshots(root *os.Root) ([]storedSnapshot, error) {
+	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	zw := gzip.NewWriter(f)
-	if _, err := zw.Write(data); err != nil {
-		zw.Close()
-		f.Close()
-		_ = os.Remove(tmp)
-		return err
+	var out []storedSnapshot
+	for _, ent := range entries {
+		name := ent.Name()
+		if !ent.Type().IsRegular() || !(strings.HasSuffix(name, ".json") || strings.HasSuffix(name, ".json.gz")) {
+			continue
+		}
+		snap, err := readSnapshot(root, name)
+		if err == nil && ValidComponent(snap.ID) && (name == snap.ID+".json" || name == snap.ID+".json.gz") {
+			out = append(out, storedSnapshot{file: name, snapshot: snap})
+		}
 	}
-	if err := zw.Close(); err != nil {
-		f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, path)
+	slices.SortFunc(out, func(a, b storedSnapshot) int {
+		return strings.Compare(b.snapshot.ID, a.snapshot.ID)
+	})
+	return out, nil
 }
 
-// readSnapshot loads one history file, accepting both the current .json.gz
-// form and the older uncompressed .json one.
-func readSnapshot(path string) (model.Snapshot, error) {
+func readSnapshot(root *os.Root, name string) (model.Snapshot, error) {
 	var snap model.Snapshot
-	raw, err := os.ReadFile(path)
+	raw, err := ReadRootRegular(root, name, maxSnapshotBytes)
 	if err != nil {
 		return snap, err
 	}
-	if strings.HasSuffix(path, ".gz") {
+	if strings.HasSuffix(name, ".gz") {
 		zr, err := gzip.NewReader(bytes.NewReader(raw))
 		if err != nil {
 			return snap, err
 		}
 		defer zr.Close()
-		raw, err = io.ReadAll(zr)
+		raw, err = io.ReadAll(io.LimitReader(zr, maxSnapshotBytes+1))
 		if err != nil {
 			return snap, err
+		}
+		if len(raw) > maxSnapshotBytes {
+			return snap, errors.New("解压后的历史副本超过大小限制")
 		}
 	}
 	err = json.Unmarshal(raw, &snap)
 	return snap, err
 }
 
-// List returns snapshots for a chapter sorted newest-first.
 func (s *SnapshotStore) List(bookID, chapterID string) ([]model.Snapshot, error) {
-	dir := s.chapterDir(bookID, chapterID)
-	entries, err := os.ReadDir(dir)
+	root, err := s.openChapter(bookID, chapterID, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
 		return nil, err
 	}
-	var out []model.Snapshot
-	for _, ent := range entries {
-		if ent.IsDir() {
-			continue
-		}
-		name := ent.Name()
-		if !strings.HasSuffix(name, ".json") && !strings.HasSuffix(name, ".json.gz") {
-			continue
-		}
-		snap, err := readSnapshot(filepath.Join(dir, name))
-		if err != nil {
-			continue
-		}
-		out = append(out, snap)
+	defer root.Close()
+	entries, err := listSnapshots(root)
+	if err != nil {
+		return nil, err
 	}
-	slices.SortFunc(out, func(a, b model.Snapshot) int {
-		return strings.Compare(b.ID, a.ID)
-	})
-	return out, nil
+	snaps := make([]model.Snapshot, 0, len(entries))
+	for _, entry := range entries {
+		snaps = append(snaps, entry.snapshot)
+	}
+	return snaps, nil
 }
 
-func (s *SnapshotStore) prune(bookID, chapterID string) error {
-	all, err := s.List(bookID, chapterID)
-	if err != nil || len(all) <= s.MaxSnapshots {
+// ImportLegacy copies the old ID-based history into a directory keyed by the
+// actual book and chapter names. The caller has checked for duplicate IDs.
+func (s *SnapshotStore) ImportLegacy(book, chapter, legacyBookID, legacyChapterID string) error {
+	if !ValidComponent(book) || !ValidComponent(chapter) || !ValidComponent(legacyBookID) || !ValidComponent(legacyChapterID) {
+		return nil
+	}
+	if dest, err := s.openChapter(book, chapter, false); err == nil {
+		return dest.Close()
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	dir := s.chapterDir(bookID, chapterID)
-	for _, old := range all[s.MaxSnapshots:] {
-		_ = os.Remove(filepath.Join(dir, old.ID+".json.gz"))
-		_ = os.Remove(filepath.Join(dir, old.ID+".json"))
+	old := NewSnapshotStore(s.WorkspaceDir, s.MaxSnapshots)
+	snaps, err := old.List(legacyBookID, legacyChapterID)
+	if err != nil || len(snaps) == 0 {
+		return err
 	}
-	return nil
+	root, err := s.openBook(book, true)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	staging := ".history-" + rand.Text()
+	stage, err := openDir(root, staging, true)
+	if err != nil {
+		return err
+	}
+	defer root.RemoveAll(staging)
+	defer stage.Close()
+	for _, snap := range snaps {
+		if snap.ChapterID != legacyChapterID {
+			continue
+		}
+		snap.ChapterID = chapter
+		if err := writeSnapshot(stage, snap); err != nil {
+			return err
+		}
+	}
+	if err := stage.Close(); err != nil {
+		return err
+	}
+	if _, err := root.Lstat(chapter); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return root.Rename(staging, chapter)
 }
 
-// DeleteBook removes every snapshot directory that belongs to bookID.
 func (s *SnapshotStore) DeleteBook(bookID string) error {
-	if bookID == "" || strings.ContainsAny(bookID, `/\`) || strings.Contains(bookID, "..") {
-		return fmt.Errorf("非法的书 ID：%q", bookID)
+	if !ValidComponent(bookID) {
+		return fmt.Errorf("非法的小说历史目录：%q", bookID)
 	}
-	return os.RemoveAll(filepath.Join(s.WorkspaceDir, ".cache", "snapshots", bookID))
+	workspace, err := os.OpenRoot(s.WorkspaceDir)
+	if err != nil {
+		return err
+	}
+	defer workspace.Close()
+	cache, err := openDir(workspace, ".cache", false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer cache.Close()
+	root, err := openDir(cache, s.directory, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return root.RemoveAll(filepath.Clean(bookID))
 }
 
-// Restore backs up currentContent if changed, then returns the target snapshot's content.
 func (s *SnapshotStore) Restore(bookID, chapterID, snapshotID, currentContent string) (string, error) {
 	all, err := s.List(bookID, chapterID)
 	if err != nil {
 		return "", err
 	}
-	var target *model.Snapshot
-	for i := range all {
-		if all[i].ID == snapshotID {
-			target = &all[i]
-			break
+	for _, snapshot := range all {
+		if snapshot.ID == snapshotID {
+			if _, _, err := s.CreateIfChanged(bookID, chapterID, "恢复历史副本前自动备份", currentContent); err != nil {
+				return "", err
+			}
+			return snapshot.Content, nil
 		}
 	}
-	if target == nil {
-		return "", fmt.Errorf("snapshot %s not found", snapshotID)
-	}
-	if _, _, err := s.CreateIfChanged(bookID, chapterID, "恢复历史副本前自动备份", currentContent); err != nil {
-		return "", err
-	}
-	return target.Content, nil
+	return "", fmt.Errorf("snapshot %s not found", snapshotID)
 }

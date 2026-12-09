@@ -6,69 +6,54 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Existing release tag (for example v0.1.0)"
         required: true
-        default: "v0.1.0"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  draft-release:
+  prepare:
     runs-on: ubuntu-latest
     outputs:
-      tag: ${{ steps.meta.outputs.tag }}
-      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+      commit: ${{ steps.verify.outputs.commit }}
     steps:
-      - uses: actions/checkout@v5
-
-      - name: Resolve and verify release version
-        id: meta
+      - name: Resolve release tag
+        id: tag
+        env:
+          DISPATCH_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
-          else
-            TAG="$GITHUB_REF_NAME"
-          fi
-          VERSION="${TAG#v}"
-          JSON_VER="$(jq -r .version mygo.json)"
-          if [ "$VERSION" != "$JSON_VER" ]; then
-            echo "::error::Tag $TAG does not match mygo.json version $JSON_VER"
+          set -euo pipefail
+          tag="${DISPATCH_TAG:-$GITHUB_REF_NAME}"
+          if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Expected an existing vMAJOR.MINOR.PATCH tag."
             exit 1
           fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\nversion=%s\n' "$tag" "${tag#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Extract release notes from CHANGELOG.md
-        id: notes
-        run: |
-          python3 - "${{ steps.meta.outputs.version }}" > "$RUNNER_TEMP/notes.md" <<'PY'
-          import pathlib, re, sys
-          ver = sys.argv[1]
-          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
-          m = re.search(rf"^##\s+{re.escape(ver)}\s*\n(.*?)(?=^##\s+|\Z)", text, re.M | re.S)
-          body = m.group(1).strip() if m else f"GoWrite v{ver}"
-          print(body)
-          PY
+      - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          persist-credentials: false
 
-      - name: Create draft release
+      - name: Verify version and record source commit
+        id: verify
         env:
-          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.tag.outputs.version }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --draft --verify-tag \
-              --title "GoWrite $TAG" \
-              --notes-file "$RUNNER_TEMP/notes.md"
-          fi
+          set -euo pipefail
+          [[ "$(jq -r .version mygo.json)" == "$VERSION" ]]
+          grep -Fx "const CurrentVersion = \"v$VERSION\"" internal/updater/updater.go
+          printf 'commit=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build:
-    needs: draft-release
+    needs: prepare
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -79,6 +64,9 @@ jobs:
           - { name: Windows, os: ubuntu-latest, platform: "windows/amd64" }
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
 
       - uses: actions/setup-go@v6
         with:
@@ -88,40 +76,114 @@ jobs:
         if: matrix.name == 'Windows'
         run: sudo apt-get update && sudo apt-get install -y nsis
 
-      - name: Build installers with mygo
-        run: go tool mygo build -platform "${{ matrix.platform }}"
-
-      - name: Package artifacts & checksums
-        id: pkg
+      - name: Build installers with pinned update verification key
         shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          UPDATE_KEY: ${{ vars.GOWRITE_RELEASE_PUBLIC_KEY }}
+          CGO_ENABLED: "0"
         run: |
+          set -euo pipefail
+          if [[ ! "$UPDATE_KEY" =~ ^[A-Za-z0-9+/]{59}=$ ]]; then
+            echo "::error::Set GOWRITE_RELEASE_PUBLIC_KEY to the Base64 Ed25519 public key in SPKI DER format."
+            exit 1
+          fi
+          export MYGO_LDFLAGS="-X github.com/gzp233/goWrite/internal/updater.releasePublicKey=$UPDATE_KEY"
+          go tool mygo build -platform "$PLATFORM"
+
+      - name: Collect installers
+        shell: bash
+        env:
+          PLATFORM_NAME: ${{ matrix.name }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
           mkdir -p release-assets
-          if [ "${{ matrix.name }}" = "macOS" ]; then
+          if [[ "$PLATFORM_NAME" == macOS ]]; then
             cp build/darwin-*/*.dmg release-assets/
           else
-            find build/windows-* -maxdepth 2 -type f -name "*setup*.exe" -exec cp {} release-assets/ \;
-            if [ -f build/windows-amd64/GoWrite.exe ]; then
-              (cd build/windows-amd64 && zip -r ../../release-assets/gowrite-${{ needs.draft-release.outputs.version }}-windows-amd64-portable.zip GoWrite.exe)
+            cp build/windows-amd64/*setup*.exe release-assets/
+            if [[ -f build/windows-amd64/GoWrite.exe ]]; then
+              (cd build/windows-amd64 && zip "../../release-assets/gowrite-$VERSION-windows-amd64-portable.zip" GoWrite.exe)
             fi
           fi
-          (cd release-assets && sha256sum * > "SHA256SUMS-${{ matrix.name }}.txt")
-          ls -lh release-assets/
 
-      - name: Upload assets to draft release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release upload "${{ needs.draft-release.outputs.tag }}" release-assets/* \
-            --repo "$GITHUB_REPOSITORY" --clobber
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: ${{ matrix.name }}
+          path: release-assets/
+          if-no-files-found: error
 
   publish:
-    needs: [draft-release, build]
+    needs: [prepare, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Publish release
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          path: release-assets
+
+      - name: Sign platform checksums
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRIVATE_KEY: ${{ secrets.GOWRITE_RELEASE_SIGNING_KEY }}
+          PUBLIC_KEY: ${{ vars.GOWRITE_RELEASE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$PRIVATE_KEY" || -z "$PUBLIC_KEY" ]]; then
+            echo "::error::An Ed25519 release signing key pair must be configured."
+            exit 1
+          fi
+          key=$(mktemp "$RUNNER_TEMP/gowrite-signing.XXXXXX")
+          trap 'rm -- "$key"' EXIT
+          printf '%s\n' "$PRIVATE_KEY" > "$key"
+          derived=$(openssl pkey -in "$key" -pubout -outform DER | base64 -w0)
+          if [[ "$derived" != "$PUBLIC_KEY" ]]; then
+            echo "::error::The release signing key does not match the pinned public key."
+            exit 1
+          fi
+          for platform in macOS Windows; do
+            (
+              cd "release-assets/$platform"
+              sums="SHA256SUMS-$platform.txt"
+              { printf '# GoWrite %s\n' "$TAG"; sha256sum -- *; } > "$RUNNER_TEMP/$sums"
+              cp "$RUNNER_TEMP/$sums" "$sums"
+              openssl pkeyutl -sign -rawin -inkey "$key" -in "$sums" -out "$sums.sig"
+            )
+          done
+
+      - name: Publish verified release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          gh release edit "${{ needs.draft-release.outputs.tag }}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --draft=false
+          set -euo pipefail
+          notes="$RUNNER_TEMP/notes.md"
+          python3 - "$VERSION" > "$notes" <<'PY'
+          import pathlib, re, sys
+          version = sys.argv[1]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          section = re.search(rf"^##\s+{re.escape(version)}\s*\n(.*?)(?=^##\s+|\Z)", text, re.M | re.S)
+          print(section.group(1).strip() if section else f"GoWrite v{version}")
+          PY
+          if draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft); then
+            if [[ "$draft" != true ]]; then
+              echo "::error::The release is already public."
+              exit 1
+            fi
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --draft --title "GoWrite $TAG" --notes-file "$notes"
+          fi
+          gh release upload "$TAG" release-assets/macOS/* release-assets/Windows/* \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false

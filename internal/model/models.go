@@ -44,6 +44,7 @@ type Volume struct {
 type Chapter struct {
 	ID             string        `yaml:"id"`
 	FileName       string        `yaml:"-"`
+	DiskRevision   string        `yaml:"-"`
 	Title          string        `yaml:"title"`
 	Status         ChapterStatus `yaml:"status"`
 	WordCount      int           `yaml:"word_count"`

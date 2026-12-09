@@ -72,7 +72,9 @@ func (a *App) editorView() {
 						Theme:       a.Bridge.RichTextTheme(),
 						NoScrollbar: true,
 						OnChange: func() {
-							a.Dirty.Set(a.Bridge.MarkChanged())
+							if a.Bridge.MarkChanged() {
+								a.Dirty.Set(true)
+							}
 							a.recomputeWordCount()
 						},
 					}).Style(s.Width(s.Fill), s.MinHeight(380))

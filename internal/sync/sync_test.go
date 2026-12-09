@@ -16,17 +16,34 @@ import (
 )
 
 type memRemote struct {
-	objs map[string]struct {
+	scope string
+	objs  map[string]struct {
 		data []byte
 		etag string
 	}
 }
 
 func newMemRemote() *memRemote {
-	return &memRemote{objs: make(map[string]struct {
+	return &memRemote{scope: "memory", objs: make(map[string]struct {
 		data []byte
 		etag string
 	})}
+}
+
+func (m *memRemote) Scope() string { return m.scope }
+
+func (m *memRemote) PutIfVersion(ctx context.Context, key string, data []byte, etag string) (string, error) {
+	if m.objs[key].etag != etag {
+		return "", errors.New("version changed")
+	}
+	return m.PutObject(ctx, key, data)
+}
+
+func (m *memRemote) DeleteIfVersion(ctx context.Context, key, etag string) error {
+	if m.objs[key].etag != etag {
+		return errors.New("version changed")
+	}
+	return m.DeleteObject(ctx, key)
 }
 
 func (m *memRemote) ListObjects(_ context.Context, prefix string) ([]RemoteObject, error) {
@@ -66,6 +83,7 @@ func TestSyncEngineUploadDownloadAndConflictCopy(t *testing.T) {
 	ws := t.TempDir()
 	rem := newMemRemote()
 	eng := NewEngine(ws, rem)
+	eng.Prefix = "test"
 	eng.Now = func() time.Time { return time.Date(2026, 12, 8, 15, 30, 0, 0, time.Local) }
 
 	// Seed local file & ignored secret file
@@ -95,7 +113,7 @@ func TestSyncEngineUploadDownloadAndConflictCopy(t *testing.T) {
 	if err := os.WriteFile(chPath, []byte("local edit"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, _ = rem.PutObject(context.Background(), "Book/chapters/085.md", []byte("remote edit"))
+	_, _ = rem.PutObject(context.Background(), "test/Book/chapters/085.md", []byte("remote edit"))
 
 	rep2, err := eng.Sync(context.Background())
 	if err != nil {
@@ -199,6 +217,7 @@ func TestSyncTrashsLocalFileDeletedRemotely(t *testing.T) {
 	ws := t.TempDir()
 	rem := newMemRemote()
 	eng := NewEngine(ws, rem)
+	eng.Prefix = "test"
 	eng.Now = func() time.Time { return time.Date(2026, 12, 8, 15, 30, 0, 0, time.Local) }
 
 	chPath := filepath.Join(ws, "Book", "chapters", "001.md")
@@ -211,7 +230,7 @@ func TestSyncTrashsLocalFileDeletedRemotely(t *testing.T) {
 	if _, err := eng.Sync(context.Background()); err != nil {
 		t.Fatalf("first sync: %v", err)
 	}
-	if err := rem.DeleteObject(context.Background(), "Book/chapters/001.md"); err != nil {
+	if err := rem.DeleteObject(context.Background(), "test/Book/chapters/001.md"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -234,14 +253,15 @@ func TestSyncTrashsLocalFileDeletedRemotely(t *testing.T) {
 func TestSyncRejectsKeysEscapingWorkspace(t *testing.T) {
 	ws := t.TempDir()
 	rem := newMemRemote()
-	_, _ = rem.PutObject(context.Background(), "../../evil.md", []byte("payload"))
+	_, _ = rem.PutObject(context.Background(), "test/../../evil.md", []byte("payload"))
 	eng := NewEngine(ws, rem)
+	eng.Prefix = "test"
 
 	rep, err := eng.Sync(context.Background())
 	if err != nil {
 		t.Fatalf("sync: %v", err)
 	}
-	if len(rep.Skipped) != 1 || rep.Skipped[0] != "../../evil.md" {
+	if len(rep.Skipped) != 1 || rep.Skipped[0] != "test/../../evil.md" {
 		t.Fatalf("expected the traversal key to be skipped, got %+v", rep)
 	}
 	// The payload must not appear anywhere above the workspace either.
@@ -257,9 +277,10 @@ func TestSyncConflictIsNotRepeatedEveryPass(t *testing.T) {
 	ws := t.TempDir()
 	rem := newMemRemote()
 	eng := NewEngine(ws, rem)
+	eng.Prefix = "test"
 	eng.Now = func() time.Time { return time.Date(2026, 12, 8, 15, 30, 0, 0, time.Local) }
 
-	path := filepath.Join(ws, "Book", "a.md")
+	path := filepath.Join(ws, "Book", "chapters", "a.md")
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +290,7 @@ func TestSyncConflictIsNotRepeatedEveryPass(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ws, "config.local.yaml"), []byte("k: v"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, _ = rem.PutObject(context.Background(), "Book/a.md", []byte("remote"))
+	_, _ = rem.PutObject(context.Background(), "test/Book/chapters/a.md", []byte("remote"))
 
 	first, err := eng.Sync(context.Background())
 	if err != nil {
@@ -283,7 +304,7 @@ func TestSyncConflictIsNotRepeatedEveryPass(t *testing.T) {
 		if err != nil {
 			t.Fatalf("repeat sync %d: %v", i, err)
 		}
-		if len(rep.Conflicts) != 0 {
+		if len(rep.Conflicts) != 1 || rep.Conflicts[0].ConflictPath != first.Conflicts[0].ConflictPath {
 			t.Fatalf("conflict must not be re-copied on pass %d: %+v", i+2, rep.Conflicts)
 		}
 	}
@@ -298,8 +319,9 @@ func TestSyncForgetsKeysDeletedOnBothSides(t *testing.T) {
 	ws := t.TempDir()
 	rem := newMemRemote()
 	eng := NewEngine(ws, rem)
+	eng.Prefix = "test"
 
-	path := filepath.Join(ws, "Book", "a.md")
+	path := filepath.Join(ws, "Book", "chapters", "a.md")
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -313,18 +335,23 @@ func TestSyncForgetsKeysDeletedOnBothSides(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if err := rem.DeleteObject(context.Background(), "Book/a.md"); err != nil {
+	if err := rem.DeleteObject(context.Background(), "test/Book/chapters/a.md"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := eng.Sync(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 
-	manifest, err := eng.loadManifest()
+	root, err := os.OpenRoot(ws)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := manifest["Book/a.md"]; ok {
+	defer root.Close()
+	manifest, err := loadManifest(root, filepath.Join(".cache", "sync-"+digest([]byte(rem.Scope()+"\ntest/"))+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := manifest["Book/chapters/a.md"]; ok {
 		t.Fatalf("a key absent from both sides must leave the manifest, got %+v", manifest)
 	}
 }
@@ -333,8 +360,9 @@ func TestSyncRefusesToActOnTruncatedListing(t *testing.T) {
 	ws := t.TempDir()
 	rem := newMemRemote()
 	eng := NewEngine(ws, rem)
+	eng.Prefix = "test"
 
-	chPath := filepath.Join(ws, "Book", "002.md")
+	chPath := filepath.Join(ws, "Book", "chapters", "002.md")
 	if err := os.MkdirAll(filepath.Dir(chPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -342,7 +370,7 @@ func TestSyncRefusesToActOnTruncatedListing(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Seed the manifest through a normal pass with the file present remotely.
-	_, _ = rem.PutObject(context.Background(), "Book/002.md", []byte("draft"))
+	_, _ = rem.PutObject(context.Background(), "test/Book/chapters/002.md", []byte("draft"))
 	if _, err := eng.Sync(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -352,8 +380,8 @@ func TestSyncRefusesToActOnTruncatedListing(t *testing.T) {
 	if !errors.Is(err, ErrListingTruncated) {
 		t.Fatalf("expected ErrListingTruncated, got %v", err)
 	}
-	if rep != nil {
-		t.Fatalf("no report should be produced from an incomplete listing: %+v", rep)
+	if len(rep.Trashed)+len(rep.Uploaded)+len(rep.Downloaded) != 0 {
+		t.Fatalf("incomplete listing produced changes: %+v", rep)
 	}
 	if _, statErr := os.Stat(chPath); statErr != nil {
 		t.Fatalf("local draft must survive a truncated listing: %v", statErr)
@@ -370,16 +398,17 @@ func TestSyncSkipsAppConfigAtWorkspaceRoot(t *testing.T) {
 	ws := t.TempDir()
 	rem := newMemRemote()
 	eng := NewEngine(ws, rem)
+	eng.Prefix = "test"
 
 	for _, name := range []string{"config.export.yaml", "gowrite.log"} {
 		if err := os.WriteFile(filepath.Join(ws, name), []byte("app-level"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := os.MkdirAll(filepath.Join(ws, "Book"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(ws, "Book", "chapters"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(ws, "Book", "a.md"), []byte("manuscript"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(ws, "Book", "chapters", "a.md"), []byte("manuscript"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -387,12 +416,102 @@ func TestSyncSkipsAppConfigAtWorkspaceRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rep.Uploaded) != 1 || rep.Uploaded[0] != "Book/a.md" {
+	if len(rep.Uploaded) != 1 || rep.Uploaded[0] != "Book/chapters/a.md" {
 		t.Fatalf("only the manuscript should sync, got %+v", rep.Uploaded)
 	}
 	for _, leaked := range []string{"config.export.yaml", "gowrite.log"} {
 		if _, ok := rem.objs[leaked]; ok {
 			t.Fatalf("%s must not be uploaded", leaked)
 		}
+	}
+}
+
+type unavailableBackup struct{ *memRemote }
+
+func (c unavailableBackup) PutIfVersion(ctx context.Context, key string, data []byte, etag string) (string, error) {
+	if strings.Contains(key, "/.trash/") {
+		return "", errors.New("backup unavailable")
+	}
+	return c.memRemote.PutIfVersion(ctx, key, data, etag)
+}
+
+func TestSyncRetainsRemoteOriginalWhenBackupFails(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	book := filepath.Join(ws, "Book")
+	if err := os.MkdirAll(book, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(book, "book.yaml")
+	if err := os.WriteFile(file, []byte("title: draft"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	remote := newMemRemote()
+	eng := NewEngine(ws, unavailableBackup{remote})
+	eng.Prefix = "test"
+	if _, err := eng.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Sync(ctx); err == nil {
+		t.Fatal("expected an error when writing the backup")
+	}
+	if raw, _, err := remote.GetObject(ctx, "test/Book/book.yaml"); err != nil || string(raw) != "title: draft" {
+		t.Fatalf("remote original was not retained: %q, %v", raw, err)
+	}
+}
+
+func TestSyncChangingRemoteKeepsLocalDraft(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	book := filepath.Join(ws, "Book")
+	if err := os.MkdirAll(book, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(book, "book.yaml")
+	if err := os.WriteFile(file, []byte("title: draft"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	eng := NewEngine(ws, newMemRemote())
+	eng.Prefix = "test"
+	if _, err := eng.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	other := newMemRemote()
+	other.scope = "second bucket"
+	eng.Client = other
+	if _, err := eng.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(file); err != nil || string(raw) != "title: draft" {
+		t.Fatalf("local draft was not retained: %q, %v", raw, err)
+	}
+}
+
+func TestSyncWorkspaceLockCoversSeparateEngines(t *testing.T) {
+	ws := t.TempDir()
+	root, err := os.OpenRoot(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	lock, err := lockWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+
+	eng := NewEngine(ws, newMemRemote())
+	eng.Prefix = "test"
+	if _, err := eng.Sync(context.Background()); err == nil {
+		t.Fatal("a second sync entered the same workspace")
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Sync(context.Background()); err != nil {
+		t.Fatalf("the workspace should become available when the first lock closes: %v", err)
 	}
 }

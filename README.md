@@ -26,7 +26,7 @@ GoWrite 完全使用 Go 语言编写，基于 [MyGo](https://github.com/egoist/m
 
 ## 环境要求
 
-- Go 1.27 或更高版本（纯 Go 构建，无需 C 编译器 / CGO）
+- Go 1.27.5 或更高版本（纯 Go 构建，无需 C 编译器 / CGO）
 
 ## 构建与运行
 
@@ -42,13 +42,21 @@ go test -race ./...                           # 运行全量单元测试与竞�
 go tool mygo build -platform darwin/arm64,darwin/amd64,windows/amd64
 ```
 
+## 云同步设置
+
+在「系统配置」中为每个工作区选一个独立前缀，同一工作区的设备使用相同的前缀。可使用字母、数字、连字符、下划线和斜杠。升级后，旧版存储桶根目录的稿件会保留在原位置。如需继续使用旧云端稿件，请先把它们复制到新前缀下，再执行同步。
+
+GoWrite 仅在确认支持按 ETag 条件删除的 Amazon S3 端点删除云端原对象。对 R2、OSS 和其他兼容端点，同步删除会报告原对象已保留，可在确认备份后通过存储服务管理对象。
+
 ## 版本发布
+
+首次发布前，请在 GitHub Actions 中配置 Ed25519 密钥对。仓库变量 `GOWRITE_RELEASE_PUBLIC_KEY` 使用 Base64 编码的 SPKI DER 公钥，仓库密钥 `GOWRITE_RELEASE_SIGNING_KEY` 使用对应的 PEM 私钥。已安装的客户端使用构建时固定的公钥验签。首次升级到有验签能力的版本时，请手动下载安装包。
 
 安装包由 GitHub Actions 自动构建并发布至 [GitHub Releases](https://github.com/gzp233/goWrite/releases)，同时包含 macOS（`arm64` / `amd64` `.dmg`）与 Windows（`amd64` 安装包与便携压缩包）：
 
 1. 在 `CHANGELOG.md` 的 `## Unreleased` 下补充本版本更新说明并提交。
 2. 运行 `./scripts/bump.sh <version>`（或 `patch` / `minor` / `major`），脚本会同步更新 `mygo.json`、`internal/updater/updater.go` 中的版本号与 `CHANGELOG.md`，并创建提交与 `v<version>` 标签。
-3. 推送 `main` 分支与标签（`git push origin main && git push origin v<version>`）后，[Release 工作流](.github/workflows/release.yml) 会自动编译打包 macOS 与 Windows 安装包、生成 SHA-256 校验文件并自动发布 Release。
+3. 推送 `main` 分支与标签（`git push origin main && git push origin v<version>`）后，[Release 工作流](.github/workflows/release.yml) 会自动编译打包 macOS 与 Windows 安装包、为 SHA-256 清单签名并发布 Release。
 
 ## 目录结构
 

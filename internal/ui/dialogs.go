@@ -289,8 +289,7 @@ func (a *App) deleteBookDialog() {
 	})
 }
 
-// unsavedChangesDialog guards navigation away from unsaved text in
-// manual-only save mode.
+// unsavedChangesDialog lets users resolve unsaved edits before leaving.
 func (a *App) unsavedChangesDialog() {
 	m.Dialog(a.UnsavedOpen, func(panel m.Element) {
 		panel.Style(a.dialogPanelStyle(480))
@@ -307,6 +306,7 @@ func (a *App) unsavedChangesDialog() {
 		}).Style(s.FontSize(13), s.TextColor(a.colors.TextSecondary))
 		m.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
 			m.Button("放弃修改").OnClick(func() { a.ResolveUnsaved("discard") })
+			m.Button("另存草稿并继续").OnClick(func() { a.ResolveUnsaved("recover") })
 			m.PrimaryButton("保存并继续").OnClick(func() { a.ResolveUnsaved("save") })
 		})
 	})

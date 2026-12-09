@@ -2,7 +2,11 @@ package updater
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,25 +15,34 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/gzp233/goWrite/internal/netpolicy"
+	"github.com/gzp233/goWrite/internal/store"
 )
 
 const CurrentVersion = "v0.1.0"
 
+// releasePublicKey contains Base64-encoded Ed25519 SPKI DER pinned at build time.
+var releasePublicKey string
+
+var releaseTagPattern = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
+var repoPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$`)
+
+const maxInstallerBytes = 512 << 20
+
 type ReleaseInfo struct {
-	Version      string
-	ReleaseNotes string
-	AssetName    string
-	DownloadURL  string
-	SHA256       string
-	// ChecksumURLs point at the release's SHA256SUMS-*.txt assets. The
-	// download path fetches them to learn the expected hash when it is not
-	// already known, instead of silently skipping verification.
-	ChecksumURLs []string
-	PublishedAt  string
+	Version       string
+	ReleaseNotes  string
+	AssetName     string
+	DownloadURL   string
+	ChecksumURLs  []string
+	signatureURLs map[string]string
+	PublishedAt   string
 }
 
 type githubRelease struct {
@@ -49,13 +62,21 @@ type Updater struct {
 	Client     *http.Client
 	GOOS       string
 	GOARCH     string
+	verifyKey  ed25519.PublicKey
 }
 
 func New(repo string) *Updater {
 	if repo == "" {
 		repo = "gzp233/goWrite"
 	}
+	var verifyKey ed25519.PublicKey
+	if der, err := base64.StdEncoding.DecodeString(releasePublicKey); err == nil {
+		if key, err := x509.ParsePKIXPublicKey(der); err == nil {
+			verifyKey, _ = key.(ed25519.PublicKey)
+		}
+	}
 	return &Updater{
+		verifyKey:  verifyKey,
 		Repo:       repo,
 		APIBaseURL: "https://api.github.com",
 		Client:     &http.Client{Timeout: 20 * time.Second},
@@ -66,32 +87,20 @@ func New(repo string) *Updater {
 
 // Check queries GitHub Releases latest endpoint and returns ReleaseInfo if a newer semver exists.
 func (u *Updater) Check(ctx context.Context, currentVersion string) (*ReleaseInfo, bool, error) {
+	if !repoPattern.MatchString(u.Repo) {
+		return nil, false, errors.New("GitHub 仓库名无效")
+	}
 	url := fmt.Sprintf("%s/repos/%s/releases/latest", strings.TrimRight(u.APIBaseURL, "/"), u.Repo)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	body, err := u.read(ctx, url, 4<<20)
 	if err != nil {
 		return nil, false, err
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "goWrite-Updater/1.0")
-
-	client := u.Client
-	if client == nil {
-		client = http.DefaultClient
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, false, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return nil, false, fmt.Errorf("github releases status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
-	}
-
 	var rel githubRelease
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
+	if err := json.Unmarshal(body, &rel); err != nil {
 		return nil, false, err
+	}
+	if !releaseTagPattern.MatchString(rel.TagName) {
+		return nil, false, errors.New("GitHub 发布版本格式无效")
 	}
 	if !IsNewerVersion(rel.TagName, currentVersion) {
 		return nil, false, nil
@@ -103,76 +112,108 @@ func (u *Updater) Check(ctx context.Context, currentVersion string) (*ReleaseInf
 		PublishedAt:  rel.PublishedAt,
 	}
 	info.AssetName, info.DownloadURL = matchPlatformAsset(rel.Assets, u.GOOS, u.GOARCH)
-	for _, a := range rel.Assets {
-		lower := strings.ToLower(a.Name)
-		if strings.HasPrefix(lower, "sha256sums") && strings.HasSuffix(lower, ".txt") {
-			info.ChecksumURLs = append(info.ChecksumURLs, a.BrowserDownloadURL)
+	urls := make(map[string]string, len(rel.Assets))
+	for _, asset := range rel.Assets {
+		urls[asset.Name] = asset.BrowserDownloadURL
+	}
+	info.signatureURLs = make(map[string]string)
+	for _, asset := range rel.Assets {
+		if strings.HasPrefix(asset.Name, "SHA256SUMS-") && strings.HasSuffix(asset.Name, ".txt") {
+			info.ChecksumURLs = append(info.ChecksumURLs, asset.BrowserDownloadURL)
+			info.signatureURLs[asset.BrowserDownloadURL] = urls[asset.Name+".sig"]
 		}
 	}
 	return info, true, nil
 }
 
-// resolveExpectedSHA256 returns the hash for info.AssetName, reading the
-// release's SHA256SUMS assets when the hash is not already known. Verification
-// is mandatory: an unverifiable download is refused rather than installed.
-func (u *Updater) resolveExpectedSHA256(ctx context.Context, info *ReleaseInfo) (string, error) {
-	if info.SHA256 != "" {
-		return strings.ToLower(info.SHA256), nil
+func (u *Updater) get(ctx context.Context, address string) (*http.Response, error) {
+	target, err := netpolicy.ParseURL(address)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "GoWrite-Updater")
+	if target.Hostname() == "api.github.com" {
+		req.Header.Set("Accept", "application/vnd.github+json")
 	}
 	client := u.Client
 	if client == nil {
-		client = http.DefaultClient
+		client = &http.Client{Timeout: 20 * time.Second}
 	}
-	var lastErr error
-	for _, sumURL := range info.ChecksumURLs {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, sumURL, nil)
-		if err != nil {
-			lastErr = err
-			continue
+	safe := *client
+	safe.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 || (target.Scheme == "https" && req.URL.Scheme != "https") {
+			return errors.New("更新下载重定向无效")
 		}
-		resp, err := client.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_, err := netpolicy.ParseURL(req.URL.String())
+		return err
+	}
+	resp, err := safe.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
-		if readErr != nil {
-			lastErr = readErr
-			continue
-		}
-		if resp.StatusCode >= 300 {
-			lastErr = fmt.Errorf("checksum %s status %d", sumURL, resp.StatusCode)
-			continue
-		}
-		if hash := parseChecksumFile(string(body), info.AssetName); hash != "" {
-			info.SHA256 = hash
-			return hash, nil
-		}
-		lastErr = fmt.Errorf("校验文件中没有 %s", info.AssetName)
+		return nil, fmt.Errorf("更新服务返回 HTTP %d", resp.StatusCode)
 	}
-	if lastErr == nil {
-		lastErr = errors.New("发布中缺少 SHA256SUMS 校验文件")
-	}
-	return "", fmt.Errorf("无法验证更新包完整性，已拒绝下载：%w", lastErr)
+	return resp, nil
 }
 
-// parseChecksumFile finds the hash of fileName in `sha256sum` output
-// ("<hex>  <name>" per line).
-func parseChecksumFile(body, fileName string) string {
-	for _, line := range strings.Split(body, "\n") {
-		fields := strings.Fields(strings.TrimSpace(line))
-		if len(fields) < 2 {
+func (u *Updater) read(ctx context.Context, address string, limit int64) ([]byte, error) {
+	resp, err := u.get(ctx, address)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err == nil && int64(len(data)) > limit {
+		return nil, errors.New("更新元数据超过大小限制")
+	}
+	return data, err
+}
+
+func (u *Updater) resolveExpectedSHA256(ctx context.Context, info *ReleaseInfo) (string, error) {
+	if len(u.verifyKey) != ed25519.PublicKeySize {
+		return "", errors.New("此构建未配置 GoWrite 更新验签公钥")
+	}
+	header := "# GoWrite " + info.Version + "\n"
+	for _, url := range info.ChecksumURLs {
+		signatureURL := info.signatureURLs[url]
+		if signatureURL == "" {
 			continue
 		}
-		name := strings.TrimPrefix(fields[1], "*")
-		if name == fileName || filepath.Base(name) == filepath.Base(fileName) {
-			if len(fields[0]) == 64 {
-				return strings.ToLower(fields[0])
-			}
+		sums, err := u.read(ctx, url, 1<<20)
+		if err != nil || !strings.HasPrefix(string(sums), header) {
+			continue
+		}
+		signature, err := u.read(ctx, signatureURL, ed25519.SignatureSize)
+		if err != nil || !ed25519.Verify(u.verifyKey, sums, signature) {
+			continue
+		}
+		if hash := parseChecksumFile(string(sums), info.AssetName); hash != "" {
+			return hash, nil
 		}
 	}
-	return ""
+	return "", errors.New("该版本缺少对应的有效签名校验清单")
+}
+
+func parseChecksumFile(body, fileName string) string {
+	var match string
+	for _, line := range strings.Split(body, "\n") {
+		hash, name, ok := strings.Cut(line, "  ")
+		if !ok || name != fileName {
+			continue
+		}
+		decoded, err := hex.DecodeString(hash)
+		if match != "" || err != nil || len(decoded) != sha256.Size {
+			return ""
+		}
+		match = strings.ToLower(hash)
+	}
+	return match
 }
 
 func matchPlatformAsset(assets []struct {
@@ -185,13 +226,15 @@ func matchPlatformAsset(assets []struct {
 
 	for _, a := range assets {
 		lower := strings.ToLower(a.Name)
-		if strings.HasSuffix(lower, ".sha256") || strings.HasSuffix(lower, ".txt") {
+		if !store.ValidComponent(a.Name) {
+			continue
+		}
+		if (goos == "darwin" && !strings.HasSuffix(lower, ".dmg") && !strings.HasSuffix(lower, ".tar.gz")) ||
+			(goos == "windows" && !strings.HasSuffix(lower, ".exe") && !strings.HasSuffix(lower, ".zip")) {
 			continue
 		}
 		score := 0
 		switch {
-		case strings.Contains(lower, targetToken):
-			score = 4
 		case goos == "darwin" && strings.HasSuffix(lower, ".dmg"):
 			if strings.Contains(lower, goarch) {
 				score = 5
@@ -207,6 +250,8 @@ func matchPlatformAsset(assets []struct {
 			}
 		case goos == "windows" && strings.HasSuffix(lower, ".zip") && strings.Contains(lower, "windows") && strings.Contains(lower, goarch):
 			score = 2
+		case strings.Contains(lower, targetToken):
+			score = 4
 		}
 		if score > bestScore {
 			bestScore = score
@@ -224,55 +269,58 @@ func (u *Updater) DownloadToStaging(ctx context.Context, info *ReleaseInfo, stag
 	if info == nil || info.DownloadURL == "" {
 		return "", fmt.Errorf("no matching release asset for %s-%s", u.GOOS, u.GOARCH)
 	}
+	if !releaseTagPattern.MatchString(info.Version) || !IsNewerVersion(info.Version, CurrentVersion) || !store.ValidComponent(info.AssetName) {
+		return "", errors.New("更新包名称或版本无效")
+	}
 	expected, err := u.resolveExpectedSHA256(ctx, info)
 	if err != nil {
 		return "", err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.DownloadURL, nil)
-	if err != nil {
-		return "", err
-	}
-	client := u.Client
-	if client == nil {
-		client = http.DefaultClient
-	}
-	resp, err := client.Do(req)
+	resp, err := u.get(ctx, info.DownloadURL)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return "", fmt.Errorf("download status %d", resp.StatusCode)
+	if resp.ContentLength > maxInstallerBytes {
+		return "", errors.New("更新包超过大小限制")
 	}
 
-	if err := os.MkdirAll(stagingDir, 0o755); err != nil {
+	if err := os.MkdirAll(stagingDir, 0o700); err != nil {
 		return "", err
 	}
-	dest := filepath.Join(stagingDir, filepath.Base(info.AssetName))
-	tmp := dest + ".tmp"
-	f, err := os.Create(tmp)
+	dir, err := os.Lstat(stagingDir)
 	if err != nil {
 		return "", err
 	}
+	if !dir.IsDir() {
+		return "", errors.New("更新缓存目录无效")
+	}
+	root, err := os.OpenRoot(stagingDir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	tmp := ".download-" + rand.Text() + ".tmp"
+	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", err
+	}
+	defer root.Remove(tmp)
 	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(f, h), resp.Body); err != nil {
-		f.Close()
-		_ = os.Remove(tmp)
+	count, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, maxInstallerBytes+1))
+	if err := errors.Join(err, f.Close()); err != nil {
 		return "", err
 	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
+	if count > maxInstallerBytes {
+		return "", errors.New("更新包超过大小限制")
+	}
+	if hex.EncodeToString(h.Sum(nil)) != expected {
+		return "", errors.New("更新包 SHA-256 与已签名清单不一致")
+	}
+	if err := root.Rename(tmp, info.AssetName); err != nil {
 		return "", err
 	}
-	gotHash := hex.EncodeToString(h.Sum(nil))
-	if !strings.EqualFold(gotHash, expected) {
-		_ = os.Remove(tmp)
-		return "", fmt.Errorf("sha256 mismatch: got %s want %s", gotHash, expected)
-	}
-	if err := os.Rename(tmp, dest); err != nil {
-		return "", err
-	}
-	return dest, nil
+	return filepath.Join(stagingDir, info.AssetName), nil
 }
 
 // IsNewerVersion compares vX.Y.Z semver strings.

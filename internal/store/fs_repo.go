@@ -2,9 +2,11 @@ package store
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,27 +29,73 @@ func NewFSRepo(workspaceDir string) *FSRepo {
 
 // WriteFileAtomic writes data to a temporary sibling file and atomically renames it.
 func (r *FSRepo) WriteFileAtomic(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
+	return r.writeFileAtomic(path, data, nil)
+}
+
+func (r *FSRepo) writeFileAtomic(path string, data []byte, check func() error) error {
+	rel, err := filepath.Rel(r.WorkspaceDir, path)
+	if err != nil || !filepath.IsLocal(rel) || rel == "." {
+		return fmt.Errorf("无法写入工作区之外的文件: %s", path)
 	}
-	if r.OnWrite != nil {
-		r.OnWrite(path)
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".gowrite-*.tmp")
+	root, err := os.OpenRoot(r.WorkspaceDir)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
+	defer root.Close()
+	return WriteRootAtomic(root, rel, data, func() error {
+		if check != nil {
+			if err := check(); err != nil {
+				return err
+			}
+		}
+		if r.OnWrite != nil {
+			r.OnWrite(path)
+		}
+		return nil
+	})
+}
+
+func (r *FSRepo) readFile(name string) ([]byte, error) {
+	rel, err := filepath.Rel(r.WorkspaceDir, name)
+	if err != nil || !filepath.IsLocal(rel) {
+		return nil, fmt.Errorf("无法读取工作区之外的文件: %s", name)
 	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
+	root, err := os.OpenRoot(r.WorkspaceDir)
+	if err != nil {
+		return nil, err
 	}
-	return os.Rename(tmpName, path)
+	defer root.Close()
+	return ReadRootRegular(root, rel, 32<<20)
+}
+
+func (r *FSRepo) readDir(name string) ([]fs.DirEntry, error) {
+	rel, err := filepath.Rel(r.WorkspaceDir, name)
+	if err != nil || !filepath.IsLocal(rel) {
+		return nil, fmt.Errorf("无法读取工作区之外的目录: %s", name)
+	}
+	root, err := os.OpenRoot(r.WorkspaceDir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return fs.ReadDir(root.FS(), filepath.ToSlash(rel))
+}
+
+func Revision(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func (r *FSRepo) ReadChapterRaw(bookDir, fileName string) ([]byte, error) {
+	if !ValidComponent(bookDir) || !ValidComponent(fileName) || filepath.Ext(fileName) != ".md" {
+		return nil, errors.New("小说目录或章节文件名无效")
+	}
+	root, err := os.OpenRoot(r.WorkspaceDir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return ReadRootRegular(root, filepath.Join(bookDir, "chapters", fileName), 32<<20)
 }
 
 // ParseFrontmatter splits `---yaml---\n\nbody` into YAML bytes and body text.
@@ -95,7 +143,19 @@ func (r *FSRepo) bootstrapMarker() string {
 // only on a brand-new workspace. Once the marker exists, an empty workspace is
 // a deliberate state (the user deleted all books) and is left untouched.
 func (r *FSRepo) EnsureBootstrap() error {
-	if err := os.MkdirAll(filepath.Join(r.WorkspaceDir, ".cache"), 0o755); err != nil {
+	if err := os.MkdirAll(r.WorkspaceDir, 0o755); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(r.WorkspaceDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	cache, err := openDir(root, ".cache", true)
+	if err != nil {
+		return err
+	}
+	if err := cache.Close(); err != nil {
 		return err
 	}
 	books, err := r.ListBooks()
@@ -119,17 +179,13 @@ func (r *FSRepo) ListBooks() ([]*model.Book, error) {
 	if err := os.MkdirAll(r.WorkspaceDir, 0o755); err != nil {
 		return nil, err
 	}
-	entries, err := os.ReadDir(r.WorkspaceDir)
+	entries, err := r.readDir(r.WorkspaceDir)
 	if err != nil {
 		return nil, err
 	}
 	var books []*model.Book
 	for _, ent := range entries {
 		if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
-			continue
-		}
-		bookFile := filepath.Join(r.WorkspaceDir, ent.Name(), "book.yaml")
-		if _, err := os.Stat(bookFile); err != nil {
 			continue
 		}
 		b, err := r.LoadBook(ent.Name())
@@ -145,7 +201,7 @@ func (r *FSRepo) BookDir(dirName string) string {
 }
 
 func (r *FSRepo) LoadBook(dirName string) (*model.Book, error) {
-	data, err := os.ReadFile(filepath.Join(r.BookDir(dirName), "book.yaml"))
+	data, err := r.readFile(filepath.Join(r.BookDir(dirName), "book.yaml"))
 	if err != nil {
 		return nil, err
 	}
@@ -182,7 +238,7 @@ func (r *FSRepo) LoadChapters(b *model.Book) ([]*model.Chapter, error) {
 // could not be parsed, for surfacing a warning in the UI.
 func (r *FSRepo) LoadChaptersReported(b *model.Book) ([]*model.Chapter, []string, error) {
 	chDir := filepath.Join(r.BookDir(b.DirName), "chapters")
-	entries, err := os.ReadDir(chDir)
+	entries, err := r.readDir(chDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil, nil
@@ -190,15 +246,26 @@ func (r *FSRepo) LoadChaptersReported(b *model.Book) ([]*model.Chapter, []string
 		return nil, nil, err
 	}
 	byID := make(map[string]*model.Chapter)
+	duplicateIDs := make(map[string]bool)
 	var orphans []*model.Chapter
 	var broken []string
 	for _, ent := range entries {
 		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") || strings.Contains(ent.Name(), ".conflict-") {
 			continue
 		}
-		ch, err := r.loadChapterFile(filepath.Join(chDir, ent.Name()), ent.Name())
+		ch, err := r.loadChapterFile(b.DirName, ent.Name())
 		if err != nil {
 			broken = append(broken, ent.Name())
+			continue
+		}
+		if duplicateIDs[ch.ID] {
+			broken = append(broken, ent.Name())
+			continue
+		}
+		if existing, duplicate := byID[ch.ID]; duplicate {
+			duplicateIDs[ch.ID] = true
+			broken = append(broken, existing.FileName, ent.Name())
+			delete(byID, ch.ID)
 			continue
 		}
 		byID[ch.ID] = ch
@@ -207,6 +274,9 @@ func (r *FSRepo) LoadChaptersReported(b *model.Book) ([]*model.Chapter, []string
 	var ordered []*model.Chapter
 	seen := make(map[string]bool)
 	for _, cid := range b.OrderedChapterIDs() {
+		if seen[cid] {
+			continue
+		}
 		if ch, ok := byID[cid]; ok {
 			ordered = append(ordered, ch)
 			seen[cid] = true
@@ -225,16 +295,17 @@ func (r *FSRepo) LoadChaptersReported(b *model.Book) ([]*model.Chapter, []string
 	return ordered, broken, nil
 }
 
-func (r *FSRepo) loadChapterFile(path, fileName string) (*model.Chapter, error) {
-	raw, err := os.ReadFile(path)
+func (r *FSRepo) loadChapterFile(bookDir, fileName string) (*model.Chapter, error) {
+	raw, err := r.ReadChapterRaw(bookDir, fileName)
 	if err != nil {
 		return nil, err
 	}
 	yml, body, hasFM := ParseFrontmatter(string(raw))
 	ch := &model.Chapter{
-		FileName: fileName,
-		Status:   model.ChapterDrafting,
-		Body:     body,
+		FileName:     fileName,
+		DiskRevision: Revision(raw),
+		Status:       model.ChapterDrafting,
+		Body:         body,
 	}
 	if hasFM {
 		if err := yaml.Unmarshal([]byte(yml), ch); err != nil {
@@ -254,6 +325,10 @@ func (r *FSRepo) loadChapterFile(path, fileName string) (*model.Chapter, error) 
 }
 
 func (r *FSRepo) SaveChapter(bookDir string, ch *model.Chapter) error {
+	return r.SaveChapterIfVersion(bookDir, ch, "")
+}
+
+func (r *FSRepo) SaveChapterIfVersion(bookDir string, ch *model.Chapter, revision string) error {
 	if ch.FileName == "" {
 		ch.FileName = ch.ID + ".md"
 	}
@@ -263,7 +338,26 @@ func (r *FSRepo) SaveChapter(bookDir string, ch *model.Chapter) error {
 	if err != nil {
 		return err
 	}
-	return r.WriteFileAtomic(filepath.Join(r.BookDir(bookDir), "chapters", ch.FileName), data)
+	if !ValidComponent(bookDir) || !ValidComponent(ch.FileName) || filepath.Ext(ch.FileName) != ".md" {
+		return errors.New("小说目录或章节文件名无效")
+	}
+	err = r.writeFileAtomic(filepath.Join(r.BookDir(bookDir), "chapters", ch.FileName), data, func() error {
+		if revision == "" {
+			return nil
+		}
+		raw, err := r.ReadChapterRaw(bookDir, ch.FileName)
+		if err != nil {
+			return err
+		}
+		if Revision(raw) != revision {
+			return errors.New("保存期间章节文件已改变")
+		}
+		return nil
+	})
+	if err == nil {
+		ch.DiskRevision = Revision(data)
+	}
+	return err
 }
 
 // CreateChapter creates a new chapter file with an initial sequence prefix and
@@ -462,56 +556,54 @@ func (r *FSRepo) AddVolume(b *model.Book, name string) (*model.Volume, error) {
 
 // ArchiveBook moves a book folder into <Workspace>/.trash/ instead of hard-deleting manuscripts.
 func (r *FSRepo) ArchiveBook(dirName string) error {
-	src := r.BookDir(dirName)
-	if _, err := os.Stat(src); err != nil {
+	root, err := r.openBookForRemoval(dirName)
+	if err != nil {
 		return err
 	}
-	trashDir := filepath.Join(r.WorkspaceDir, ".trash")
-	if err := os.MkdirAll(trashDir, 0o755); err != nil {
+	defer root.Close()
+	if err := root.MkdirAll(".trash", 0o755); err != nil {
 		return err
 	}
-	dst := filepath.Join(trashDir, fmt.Sprintf("%s_%s", dirName, time.Now().Format("20060102-150405")))
-	return os.Rename(src, dst)
+	destination := dirName + "_" + time.Now().Format("20060102-150405") + "_" + rand.Text()
+	return root.Rename(dirName, filepath.Join(".trash", destination))
 }
 
-// DeleteBook permanently removes a book directory, including its chapters,
-// wiki entries and timeline. Callers are responsible for clearing derived
-// caches such as the SQLite index and history snapshots.
+// DeleteBook removes a verified book directory within the opened workspace.
 func (r *FSRepo) DeleteBook(dirName string) error {
-	if err := r.validDirName(dirName); err != nil {
+	root, err := r.openBookForRemoval(dirName)
+	if err != nil {
 		return err
 	}
-	src := r.BookDir(dirName)
-	if _, err := os.Stat(src); err != nil {
-		return err
-	}
-	return os.RemoveAll(src)
+	defer root.Close()
+	return root.RemoveAll(dirName)
 }
 
-// validDirName rejects names that could escape the workspace root, while still
-// allowing titles that merely contain dots ("第1卷..2").
-func (r *FSRepo) validDirName(name string) error {
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
-		return fmt.Errorf("非法的书目录名：%q", name)
+func (r *FSRepo) openBookForRemoval(dirName string) (*os.Root, error) {
+	if !ValidComponent(dirName) {
+		return nil, fmt.Errorf("非法的书目录名：%q", dirName)
 	}
-	root, err := filepath.Abs(r.WorkspaceDir)
+	root, err := os.OpenRoot(r.WorkspaceDir)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	full, err := filepath.Abs(filepath.Join(root, name))
+	info, err := root.Lstat(dirName)
+	if err == nil && !info.IsDir() {
+		err = fmt.Errorf("%s: 小说目录无效", dirName)
+	}
+	if err == nil {
+		_, err = ReadRootRegular(root, filepath.Join(dirName, "book.yaml"), 32<<20)
+	}
 	if err != nil {
-		return err
+		root.Close()
+		return nil, err
 	}
-	if full != root && !strings.HasPrefix(full, root+string(filepath.Separator)) {
-		return fmt.Errorf("非法的书目录名：%q", name)
-	}
-	return nil
+	return root, nil
 }
 
 func sanitizeBookDirName(title string) string {
 	replacer := strings.NewReplacer("/", "_", "\\", "_", ":", "_", "*", "_", "?", "_", "\"", "_", "<", "_", ">", "_", "|", "_")
 	clean := strings.TrimSpace(replacer.Replace(title))
-	if clean == "" || clean == "." || clean == ".." {
+	if !ValidComponent(clean) {
 		return "book_" + shortRandomID()
 	}
 	return clean
@@ -519,7 +611,7 @@ func sanitizeBookDirName(title string) string {
 
 func (r *FSRepo) LoadCharacters(bookDir string) ([]*model.Character, error) {
 	dir := filepath.Join(r.BookDir(bookDir), "wiki", "characters")
-	entries, err := os.ReadDir(dir)
+	entries, err := r.readDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -531,7 +623,7 @@ func (r *FSRepo) LoadCharacters(bookDir string) ([]*model.Character, error) {
 		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, ent.Name()))
+		raw, err := r.readFile(filepath.Join(dir, ent.Name()))
 		if err != nil {
 			continue
 		}
@@ -561,7 +653,7 @@ func (r *FSRepo) SaveCharacter(bookDir string, c *model.Character) error {
 
 func (r *FSRepo) LoadWorldEntries(bookDir string) ([]*model.WorldEntry, error) {
 	dir := filepath.Join(r.BookDir(bookDir), "wiki", "world")
-	entries, err := os.ReadDir(dir)
+	entries, err := r.readDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -573,7 +665,7 @@ func (r *FSRepo) LoadWorldEntries(bookDir string) ([]*model.WorldEntry, error) {
 		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, ent.Name()))
+		raw, err := r.readFile(filepath.Join(dir, ent.Name()))
 		if err != nil {
 			continue
 		}
@@ -606,7 +698,7 @@ func (r *FSRepo) SaveWorldEntry(bookDir string, w *model.WorldEntry) error {
 
 func (r *FSRepo) LoadForeshadowing(bookDir string) ([]model.Foreshadowing, error) {
 	path := filepath.Join(r.BookDir(bookDir), "wiki", "foreshadowing.yaml")
-	data, err := os.ReadFile(path)
+	data, err := r.readFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -632,7 +724,7 @@ func (r *FSRepo) SaveForeshadowing(bookDir string, list []model.Foreshadowing) e
 // book has no custom rules, which is not an error.
 func (r *FSRepo) LoadConflictRules(bookDir string) ([]model.ConflictRule, error) {
 	path := filepath.Join(r.BookDir(bookDir), "wiki", "conflict_rules.yaml")
-	data, err := os.ReadFile(path)
+	data, err := r.readFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -657,7 +749,7 @@ func (r *FSRepo) SaveConflictRules(bookDir string, list []model.ConflictRule) er
 
 func (r *FSRepo) LoadTimeline(bookDir string) ([]model.TimelineEvent, error) {
 	path := filepath.Join(r.BookDir(bookDir), "timeline.yaml")
-	data, err := os.ReadFile(path)
+	data, err := r.readFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil

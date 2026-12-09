@@ -15,6 +15,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/gzp233/goWrite/internal/netpolicy"
 )
 
 type RemoteObject struct {
@@ -25,10 +27,12 @@ type RemoteObject struct {
 
 // StorageClient abstracts object storage operations for OSS / S3 / R2.
 type StorageClient interface {
+	Scope() string
 	ListObjects(ctx context.Context, prefix string) ([]RemoteObject, error)
 	GetObject(ctx context.Context, key string) ([]byte, string, error)
-	PutObject(ctx context.Context, key string, data []byte) (string, error)
-	DeleteObject(ctx context.Context, key string) error
+	// An empty version means the object must not already exist.
+	PutIfVersion(ctx context.Context, key string, data []byte, etag string) (string, error)
+	DeleteIfVersion(ctx context.Context, key string, etag string) error
 }
 
 // ErrListingTruncated reports that a remote listing ended before every object
@@ -59,6 +63,10 @@ func NewS3Client(endpoint, bucket, region, ak, sk string) *S3Client {
 		HTTPClient:      &http.Client{Timeout: 20 * time.Second},
 		Now:             func() time.Time { return time.Now().UTC() },
 	}
+}
+
+func (c *S3Client) Scope() string {
+	return c.Endpoint + "/" + c.Bucket + "\n" + c.Region
 }
 
 func (c *S3Client) objectURL(key string, query url.Values) string {
@@ -105,6 +113,19 @@ func awsURIEscape(s string, encodeSlash bool) string {
 }
 
 func (c *S3Client) doSigned(ctx context.Context, method, key string, query url.Values, body []byte) (*http.Response, error) {
+	return c.doSignedWithCondition(ctx, method, key, query, body, "", "")
+}
+
+func (c *S3Client) doSignedWithCondition(ctx context.Context, method, key string, query url.Values, body []byte, condition, value string) (*http.Response, error) {
+	endpoint, err := netpolicy.ParseURL(c.Endpoint)
+	if err != nil {
+		return nil, err
+	}
+	if endpoint.RawQuery != "" || c.Bucket == "" || strings.ContainsFunc(c.Bucket, func(b rune) bool {
+		return !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-' || b == '.')
+	}) {
+		return nil, errors.New("云存储服务端点或存储桶无效")
+	}
 	fullURL := c.objectURL(key, query)
 	req, err := http.NewRequestWithContext(ctx, method, fullURL, bytes.NewReader(body))
 	if err != nil {
@@ -120,6 +141,9 @@ func (c *S3Client) doSigned(ctx context.Context, method, key string, query url.V
 	req.Header.Set("Host", req.URL.Host)
 	req.Header.Set("x-amz-date", amzDate)
 	req.Header.Set("x-amz-content-sha256", payloadHash)
+	if condition != "" {
+		req.Header.Set(condition, value)
+	}
 
 	canonicalURI := req.URL.EscapedPath()
 	if canonicalURI == "" {
@@ -128,6 +152,10 @@ func (c *S3Client) doSigned(ctx context.Context, method, key string, query url.V
 	canonicalQuery := canonicalQueryString(query)
 	signedHeaders := "host;x-amz-content-sha256;x-amz-date"
 	canonicalHeaders := fmt.Sprintf("host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n", req.URL.Host, payloadHash, amzDate)
+	if condition != "" {
+		signedHeaders = "host;" + condition + ";x-amz-content-sha256;x-amz-date"
+		canonicalHeaders = fmt.Sprintf("host:%s\n%s:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n", req.URL.Host, condition, value, payloadHash, amzDate)
+	}
 	canonicalRequest := strings.Join([]string{
 		method, canonicalURI, canonicalQuery, canonicalHeaders, signedHeaders, payloadHash,
 	}, "\n")
@@ -157,7 +185,9 @@ func (c *S3Client) doSigned(ctx context.Context, method, key string, query url.V
 	if client == nil {
 		client = http.DefaultClient
 	}
-	return client.Do(req)
+	safeClient := *client
+	safeClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
+	return safeClient.Do(req)
 }
 
 func canonicalQueryString(q url.Values) string {
@@ -213,10 +243,13 @@ func (c *S3Client) ListObjects(ctx context.Context, prefix string) ([]RemoteObje
 			return nil, fmt.Errorf("s3 list status %d: %s", resp.StatusCode, string(b))
 		}
 		var parsed listBucketResult
-		decodeErr := xml.NewDecoder(resp.Body).Decode(&parsed)
+		decodeErr := xml.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&parsed)
 		resp.Body.Close()
 		if decodeErr != nil {
 			return nil, decodeErr
+		}
+		if len(out)+len(parsed.Contents) > maxSyncObjects {
+			return nil, fmt.Errorf("云端对象数量超过同步限制: %w", ErrListingTruncated)
 		}
 		for _, item := range parsed.Contents {
 			out = append(out, RemoteObject{
@@ -228,7 +261,7 @@ func (c *S3Client) ListObjects(ctx context.Context, prefix string) ([]RemoteObje
 		if !parsed.IsTruncated {
 			return out, nil
 		}
-		if parsed.NextContinuationToken == "" {
+		if parsed.NextContinuationToken == "" || parsed.NextContinuationToken == token {
 			return nil, ErrListingTruncated
 		}
 		token = parsed.NextContinuationToken
@@ -237,6 +270,7 @@ func (c *S3Client) ListObjects(ctx context.Context, prefix string) ([]RemoteObje
 }
 
 type listBucketResult struct {
+	XMLName  xml.Name `xml:"ListBucketResult"`
 	Contents []struct {
 		Key  string `xml:"Key"`
 		ETag string `xml:"ETag"`
@@ -256,15 +290,22 @@ func (c *S3Client) GetObject(ctx context.Context, key string) ([]byte, string, e
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return nil, "", fmt.Errorf("s3 get %s status %d: %s", key, resp.StatusCode, string(b))
 	}
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxObjectBytes+1))
 	if err != nil {
 		return nil, "", err
+	}
+	if len(data) > maxObjectBytes {
+		return nil, "", fmt.Errorf("云端对象超过 %d 字节", maxObjectBytes)
 	}
 	return data, strings.Trim(resp.Header.Get("ETag"), `"`), nil
 }
 
-func (c *S3Client) PutObject(ctx context.Context, key string, data []byte) (string, error) {
-	resp, err := c.doSigned(ctx, http.MethodPut, key, nil, data)
+func (c *S3Client) PutIfVersion(ctx context.Context, key string, data []byte, etag string) (string, error) {
+	condition, value := "if-none-match", "*"
+	if etag != "" {
+		condition, value = "if-match", quoteETag(etag)
+	}
+	resp, err := c.doSignedWithCondition(ctx, http.MethodPut, key, nil, data, condition, value)
 	if err != nil {
 		return "", err
 	}
@@ -276,8 +317,21 @@ func (c *S3Client) PutObject(ctx context.Context, key string, data []byte) (stri
 	return strings.Trim(resp.Header.Get("ETag"), `"`), nil
 }
 
-func (c *S3Client) DeleteObject(ctx context.Context, key string) error {
-	resp, err := c.doSigned(ctx, http.MethodDelete, key, nil, nil)
+func (c *S3Client) DeleteIfVersion(ctx context.Context, key string, etag string) error {
+	if etag == "" {
+		return errors.New("无法删除没有 ETag 的对象")
+	}
+	endpoint, err := url.Parse(c.Endpoint)
+	if err != nil {
+		return err
+	}
+	host := strings.ToLower(endpoint.Hostname())
+	// Several compatible services silently ignore If-Match on DELETE. Only
+	// send destructive requests to the service that guarantees the check.
+	if !(strings.HasSuffix(host, ".amazonaws.com") || strings.HasSuffix(host, ".amazonaws.com.cn")) {
+		return errors.New("此云端服务的条件删除未获验证，云端原对象已保留")
+	}
+	resp, err := c.doSignedWithCondition(ctx, http.MethodDelete, key, nil, nil, "if-match", quoteETag(etag))
 	if err != nil {
 		return err
 	}
@@ -287,4 +341,8 @@ func (c *S3Client) DeleteObject(ctx context.Context, key string) error {
 		return fmt.Errorf("s3 delete %s status %d: %s", key, resp.StatusCode, string(b))
 	}
 	return nil
+}
+
+func quoteETag(etag string) string {
+	return "\"" + etag + "\""
 }

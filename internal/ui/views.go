@@ -507,6 +507,9 @@ func (a *App) settingsView() {
 				settingRow("存储桶 (Bucket)", func() {
 					m.TextInput(a.SettingOSSBucket).Style(s.Grow(1))
 				})
+				settingRow("工作区前缀", func() {
+					m.TextInput(a.SettingOSSPrefix).Placeholder("同一工作区的设备填写相同前缀").Style(s.Grow(1))
+				})
 				settingRow("区域 (Region)", func() {
 					m.TextInput(a.SettingOSSRegion).Placeholder("auto 或 ap-guangzhou").Style(s.Grow(1))
 				})

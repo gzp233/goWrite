@@ -221,6 +221,7 @@ func TestExternalChangeReloadsCleanChapterAndBacksUpDirtyOne(t *testing.T) {
 	if err := os.WriteFile(chapterPath, []byte("---\nid: "+ch.ID+"\ntitle: 又改一次\n---\n\n同步引擎写入的新正文。"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	app.handleExternalChange(chapterPath)
 	app.SaveCurrentChapter("测试保存")
 
 	entries, err := os.ReadDir(filepath.Dir(chapterPath))
@@ -475,5 +476,93 @@ func TestConflictRuleRoundTrip(t *testing.T) {
 	hints := app.localRuleHints(book, app.Chapters.Peek()[0], "他抽出一柄完好的剑")
 	if len(hints) != 1 {
 		t.Fatalf("expected the custom rule to fire, got %+v", hints)
+	}
+}
+
+func TestSaveFailurePreventsChapterChange(t *testing.T) {
+	app, _ := newHeadlessApp(t)
+	active := app.currentChapter()
+	other := app.Chapters.Peek()[0]
+	dir := filepath.Join(app.Repo.BookDir(app.currentBook().DirName), "chapters")
+	if err := os.Rename(dir, dir+"-backup"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, []byte("cannot write chapter here"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	app.Bridge.Doc.InsertText("未保存正文")
+	app.Dirty.Set(true)
+	app.selectChapter(other.ID, true)
+	if app.ActiveChapterID.Peek() != active.ID || !app.Dirty.Peek() {
+		t.Fatal("editor left the chapter despite the save error")
+	}
+}
+
+func TestWorkspaceSwitchSavesDraft(t *testing.T) {
+	app, _ := newHeadlessApp(t)
+	file := filepath.Join(app.Repo.BookDir(app.currentBook().DirName), "chapters", app.currentChapter().FileName)
+	app.Bridge.Doc.InsertText("工作区切换前的正文")
+	app.Dirty.Set(true)
+	workspace := t.TempDir()
+	app.SettingWorkspace.Set(workspace)
+	app.SaveAppConfig()
+	raw, err := os.ReadFile(file)
+	if err != nil || !strings.Contains(string(raw), "工作区切换前的正文") || app.Cfg.WorkspaceDir != workspace {
+		t.Fatalf("workspace switch did not save the current draft: %v", err)
+	}
+}
+
+func TestRenamedChapterCannotOverwriteAnotherChapter(t *testing.T) {
+	app, _ := newHeadlessApp(t)
+	active := app.currentChapter()
+	chapterDir := filepath.Join(app.Repo.BookDir(app.currentBook().DirName), "chapters")
+	originalPath := filepath.Join(chapterDir, active.FileName)
+	otherPath := filepath.Join(chapterDir, app.Chapters.Peek()[0].FileName)
+	before, err := os.ReadFile(otherPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.Bridge.Doc.InsertText("只属于当前章的未保存正文")
+	app.Dirty.Set(true)
+	if err := os.Rename(originalPath, originalPath+".backup"); err != nil {
+		t.Fatal(err)
+	}
+	app.handleExternalChange(originalPath)
+	if app.SaveCurrentChapter("测试") || !app.Dirty.Peek() {
+		t.Fatal("save should stop while the active chapter is missing")
+	}
+	after, err := os.ReadFile(otherPath)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("another chapter changed: %v", err)
+	}
+	next := app.Chapters.Peek()[0]
+	app.selectChapter(next.ID, true)
+	app.ResolveUnsaved("recover")
+	files, err := filepath.Glob(filepath.Join(filepath.Dir(app.CfgPath), "recovered-drafts", "*.md"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("recovering a draft should create one local Markdown file: %v, %v", files, err)
+	}
+	recovered, err := os.ReadFile(files[0])
+	if err != nil || !strings.Contains(string(recovered), "只属于当前章的未保存正文") || app.ActiveChapterID.Peek() != next.ID {
+		t.Fatalf("draft was not recovered before navigating: %v", err)
+	}
+}
+
+func TestFinishingOldAICallKeepsCurrentCall(t *testing.T) {
+	app, _ := newHeadlessApp(t)
+	old := app.startAICall()
+	current := app.startAICall()
+	app.finishAICall(old)
+
+	applied := false
+	app.postAI(old, true, func() { t.Error("obsolete response was applied") })
+	app.postAI(current, true, func() {
+		applied = true
+		if current.ctx.Err() != nil {
+			t.Error("request was canceled before its result was applied")
+		}
+	})
+	if !applied || current.ctx.Err() == nil {
+		t.Fatal("current AI result should be applied before the request is finalized")
 	}
 }

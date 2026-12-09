@@ -10,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/gzp233/goWrite/internal/netpolicy"
 )
 
 // DeepSeekProvider streams completions from an OpenAI-compatible HTTP SSE endpoint.
@@ -69,11 +71,15 @@ func (p *DeepSeekProvider) StreamChat(ctx context.Context, req ChatRequest, onTo
 		return err
 	}
 
-	endpoint := p.BaseURL + "/v1/chat/completions"
-	if strings.HasSuffix(p.BaseURL, "/v1") {
-		endpoint = p.BaseURL + "/chat/completions"
+	base, err := netpolicy.ParseURL(p.BaseURL)
+	if err != nil {
+		return err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if !strings.HasSuffix(base.Path, "/v1") {
+		base = base.JoinPath("v1")
+	}
+	endpoint := base.JoinPath("chat/completions")
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -85,7 +91,11 @@ func (p *DeepSeekProvider) StreamChat(ctx context.Context, req ChatRequest, onTo
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := client.Do(httpReq)
+	safeClient := *client
+	safeClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, err := safeClient.Do(httpReq)
 	if err != nil {
 		return err
 	}
@@ -96,7 +106,8 @@ func (p *DeepSeekProvider) StreamChat(ctx context.Context, req ChatRequest, onTo
 		return fmt.Errorf("deepseek status %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
 	}
 
-	scanner := bufio.NewScanner(resp.Body)
+	limited := &io.LimitedReader{R: resp.Body, N: maxAIResponseBytes + 1}
+	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -104,8 +115,11 @@ func (p *DeepSeekProvider) StreamChat(ctx context.Context, req ChatRequest, onTo
 			continue
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if limited.N == 0 {
+			return errors.New("AI 响应超过大小限制")
+		}
 		if data == "[DONE]" {
-			break
+			return nil
 		}
 		var chunk struct {
 			Choices []struct {
@@ -132,5 +146,8 @@ func (p *DeepSeekProvider) StreamChat(ctx context.Context, req ChatRequest, onTo
 	if ctx.Err() != nil {
 		return fmt.Errorf("AI 请求已超时或取消：%w", ctx.Err())
 	}
-	return nil
+	if limited.N == 0 {
+		return errors.New("AI 响应超过大小限制")
+	}
+	return errors.New("AI 响应在完成前中断")
 }

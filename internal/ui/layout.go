@@ -10,12 +10,13 @@ import (
 
 // View renders the entire GoWrite layered-cards workspace.
 func (a *App) View() {
-	a.UICtx = m.Current()
+	ctx := m.Current()
+	a.uiCtx.Store(ctx)
 	a.syncWindowThemeAndSource()
 	a.startupOnce.Do(func() {
 		a.StartAutoSaveTimer()
 		if a.Cfg.Updater.AutoCheckOnStartup {
-			a.UICtx.Post(func() {
+			ctx.Post(func() {
 				a.CheckForUpdates(a.Cfg.Updater.AutoDownload)
 			})
 		}
@@ -47,7 +48,7 @@ func (a *App) View() {
 		).Children(func() {
 			m.Show(func() bool {
 				v := a.ActiveView.Get()
-				if !a.HasBooks.Get() {
+				if !a.HasBooks.Get() && !a.Dirty.Get() {
 					return false
 				}
 				return a.SidebarOpen.Get() && !a.ZenMode.Get() && v != ViewBooks && v != ViewSettings
