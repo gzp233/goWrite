@@ -2,7 +2,7 @@
   "name": "GoWrite",
   "slug": "gowrite",
   "identifier": "com.gzp233.gowrite",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "publisher": "gzp233",
   "license": "MIT",
   "icon": "internal/assets/icon.png",
