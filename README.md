@@ -14,15 +14,19 @@ GoWrite 完全使用 Go 语言编写，基于 [MyGo](https://github.com/egoist/m
 
 ## 核心特性
 
-- **Local-First 本地优先**：以 Markdown + YAML 作为唯一真相源，`.cache/index.db` 仅为可随时重建的本地 SQLite 缓存。
-- **分层卡片与双主题**：内置日间「暖灰卡纸（Warm Stone）」与夜间「暮夜浮卡（Dark Layered）」双主题，支持一键切换与「专注模式」。
-- **所见即所得写作体验**：基于 `mygo/ui/richtext` 渲染长篇单章，支持中文字体选择、字号切换（14–26 号字）、中文首行缩进两字符与双口径字数统计。
+- **Local-First 本地优先**：以 Markdown + YAML 作为唯一真相源，`.cache/index.db` 与 `.cache/ai-cache/` 均为本地缓存，不污染稿件仓库或云同步目录。
+- **三栏可调工作台与双主题**：最左侧为图标导航栏，左侧边栏以「世界观设定 / 所有角色 / 所有伏笔 / 卷章目录」四文件夹树状浏览（默认仅展开卷章目录），两侧栏支持拖拽调宽并记住宽度；内置日间「暖灰卡纸（Warm Stone）」与夜间「暮夜浮卡（Dark Layered）」双主题及「专注模式」。
+- **纯净写作区与章内查找替换**：正文工具栏聚焦写作必需项（首行缩进、正文字体、字号 14–26 号、章节状态、历史、保存、查找替换），正文区仅展示章节标题与 `mygo/ui/richtext` 所见即所得正文；支持 `⌘F` 唤起章内查找与批量替换（实时高亮、上下跳转及单次可撤销全部替换）。
 - **不改 ID 的目录调序与历史副本**：通过 `book.yaml` 维护卷章顺序，右键章节支持「移动到第 X 章前 / 后」而不改动文件与稳定 ID；支持手动保存、关闭章节/窗口自动保存及可配置间隔（秒）的定时自动保存，仅正文发生变动时保留历史副本（默认上限 10 份，gzip 压缩存储）。
-- **多书管理与设定联动**：内置小说管理（新建小说、编辑作品信息、分卷管理、安全归档）、角色档案、世界观设定、伏笔追踪表与时间线视图；角色 `state_log` 按章节严格过滤，回头修改早期章节不误报未来状态冲突。
-- **非 RAG 精准上下文 AI 助手**：支持 DeepSeek HTTP SSE 与本地 `agy` CLI（`stdin` + `stream-json`）双引擎；按需手动触发选区/全章逻辑体检，自动拼装前 3 章摘要、截止当前章的角色状态、未回收伏笔规则与 `@` 显式引用，并提供红绿 Diff 审阅卡片。
+- **右侧「辅助 / 摘要 / 检查」三 Tab 联动**：
+  - **辅助**：展示本章关联角色状态（按章节严格过滤，不误报未来章节状态）、未回收伏笔、时间锚点，以及支持 `@` 自动提示与蓝字高亮的 AI 助手（输出自动持久化缓存到当前章节）。
+  - **摘要**：支持一键「生成摘要与状态」、Markdown 排版预览与编辑，并将 AI 识别到的角色状态变化一键追加到 `state_log`。
+  - **检查**：支持「单章 / 多章」单选（多章可配置最近 N 章摘要，默认 5 章）与可选额外检查要求，自动按作用域结合启用规则及内置角色状态/伏笔/时间线/世界观逻辑，逐条输出检查结果与修改建议（不改写整章）；单章与多章结果分别独立缓存在本地。
+- **统一「规则管理」模块**：将文风规范与避坑雷点统一为「章内规则」和「跨章规则」，默认只读预览、点击「编辑」修改，支持从外部素材文本 AI 提炼规则并自动划分作用域、跨书复制与全局模板库（自动兼容迁移旧版 `style_guide.yaml` 与 `taboos.yaml`）。
+- **多书管理与设定百科**：内置小说管理（新建、编辑信息、分卷、安全归档、彻底删除）、卷章大纲以及默认只读 + 大尺寸弹窗编辑的角色档案、世界观设定、伏笔追踪表与时间线视图；角色与世界观支持 AI 生成与扩写；除正文外所有输入框统一采用菜单字体与固定 `16px` 字号。
 - **纯 Go 中文全文检索**：基于 `modernc.org/sqlite` FTS5 + 中文 Bigram 预分词，零 CGO 支持 2 字人名与关键词秒级检索（`⌘K`）。
-- **云端增量同步与防丢稿**：支持 S3 / 阿里云 OSS / Cloudflare R2 三方增量同步，双端冲突自动落盘 `.conflict-YYYYMMDD-HHMM` 冲突副本，绝不覆盖本地稿件。
-- **密钥隔离**：AI API Key 与 OSS 密钥仅通过应用内「系统配置」页面保存至系统用户配置目录（如 macOS `~/Library/Application Support/GoWrite/config.yaml`），不进入 Git 仓库或云同步工作区。
+- **云端增量同步与防丢稿**：支持 S3 / 阿里云 OSS / 腾讯云 COS / Cloudflare R2 三方增量同步，双端冲突自动落盘 `.conflict-` 冲突副本，绝不覆盖本地稿件。
+- **密钥隔离与自动更新**：AI API Key 与 OSS 密钥仅通过应用内「系统配置」页面保存至系统用户配置目录（如 macOS `~/Library/Application Support/GoWrite/config.yaml`），不进入 Git 仓库或云同步工作区；内置 GitHub Releases Ed25519 验签下载与安装重启。
 
 ## 环境要求
 
@@ -68,13 +72,14 @@ go tool mygo build -platform darwin/arm64,darwin/amd64,windows/amd64
 | `internal/assets/` | 嵌入应用图标资源（`icon.png`） |
 | `internal/config/` | 配置模型、用户配置目录自动读写与边界归一化 |
 | `internal/theme/` | Warm Stone / Dark Layered 配色 Token 与主题字体适配 |
-| `internal/model/` | Book、Chapter、Character（含 `state_log`）、Foreshadowing、Timeline 领域模型 |
-| `internal/store/` | Markdown + YAML 原子读写、gzip 历史副本、SQLite FTS5 中文 Bigram 索引、`fsnotify` 监听与导出 |
-| `internal/editor/` | `mygo/ui/richtext` 桥接与红绿 Diff 审阅状态机 |
-| `internal/ai/` | DeepSeek SSE、`agy` CLI 管道与非 RAG 上下文拼装器 |
-| `internal/sync/` | S3 / OSS / R2 SigV4 客户端与三方增量同步冲突保护引擎 |
-| `internal/updater/` | GitHub Releases 版本检查与校验下载 |
-| `internal/ui/` | 三栏分层卡片主界面、独立管理视图、系统配置页与弹窗 |
+| `internal/model/` | Book、Chapter、Character（含 `state_log`）、Foreshadowing、Timeline、Rule（章内/跨章）领域模型 |
+| `internal/store/` | Markdown + YAML 原子读写、gzip 历史副本、本地 AI 检查/辅助缓存、全局规则模板、SQLite FTS5 中文 Bigram 索引、`fsnotify` 监听与导出 |
+| `internal/editor/` | `mygo/ui/richtext` 桥接、章内查找替换与 Diff 工具 |
+| `internal/ai/` | DeepSeek SSE、`agy` CLI 管道、非 RAG 多章上下文拼装与统一检查/规则提炼 Prompt |
+| `internal/netpolicy/` | 更新检查与下载 URL 安全校验策略 |
+| `internal/sync/` | S3 / OSS / COS / R2 SigV4 客户端与三方增量同步冲突保护引擎 |
+| `internal/updater/` | GitHub Releases 版本检查、Ed25519 验签下载与安装重启 |
+| `internal/ui/` | 三栏分层卡片主界面、右侧三 Tab 栏、规则管理、大纲/设定详情与大尺寸编辑弹窗 |
 
 ## 许可证
 

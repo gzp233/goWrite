@@ -104,7 +104,35 @@ type TimelineEvent struct {
 	Characters []string `yaml:"characters,omitempty"`
 }
 
-// StyleGuide represents a writing style reference rule stored in wiki/style_guide.yaml.
+// RuleScope indicates whether a rule applies within a single chapter or across chapters.
+type RuleScope string
+
+const (
+	RuleScopeChapter      RuleScope = "chapter"
+	RuleScopeCrossChapter RuleScope = "cross_chapter"
+)
+
+// Rule represents a unified writing/taboo rule stored in wiki/rules.yaml.
+type Rule struct {
+	ID          string    `yaml:"id" json:"id"`
+	Title       string    `yaml:"title" json:"title"`
+	Scope       RuleScope `yaml:"scope" json:"scope"`
+	Category    string    `yaml:"category,omitempty" json:"category,omitempty"`
+	Severity    string    `yaml:"severity,omitempty" json:"severity,omitempty"` // "high" | "warn"
+	Enabled     bool      `yaml:"enabled" json:"enabled"`
+	SourceNote  string    `yaml:"source_note,omitempty" json:"source_note,omitempty"`
+	Description string    `yaml:"description" json:"description"`
+}
+
+// EffectiveScope returns RuleScopeCrossChapter when explicitly configured, defaulting to RuleScopeChapter.
+func (r Rule) EffectiveScope() RuleScope {
+	if r.Scope == RuleScopeCrossChapter {
+		return RuleScopeCrossChapter
+	}
+	return RuleScopeChapter
+}
+
+// StyleGuide represents a legacy writing style reference rule stored in wiki/style_guide.yaml.
 type StyleGuide struct {
 	ID         string `yaml:"id" json:"id"`
 	Title      string `yaml:"title" json:"title"`
@@ -114,7 +142,7 @@ type StyleGuide struct {
 	Content    string `yaml:"content" json:"content"`
 }
 
-// TabooRule represents a plot/style taboo to avoid, stored in wiki/taboos.yaml.
+// TabooRule represents a legacy plot/style taboo to avoid, stored in wiki/taboos.yaml.
 type TabooRule struct {
 	ID          string `yaml:"id" json:"id"`
 	Title       string `yaml:"title" json:"title"`

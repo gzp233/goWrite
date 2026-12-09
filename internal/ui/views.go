@@ -135,7 +135,7 @@ func (a *App) booksView() {
 							).Selectable()
 							if isCur {
 								m.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
-									m.TextInput(a.NewVolumeInput).Placeholder("新分卷名称（如：第二卷：北境风云）").Style(s.Grow(1))
+									m.TextInput(a.NewVolumeInput).Placeholder("新分卷名称（如：第二卷：北境风云）").Style(s.Grow(1), a.inputFontStyle())
 									m.Button("＋ 新增分卷").OnClick(func() { a.AddVolumeToCurrentBook(a.NewVolumeInput.Peek()) })
 								})
 							}
@@ -283,7 +283,6 @@ func (a *App) outlineView() {
 										m.Text(fmt.Sprintf("%d. %s", seq, chRef.Title)).Style(
 											a.contentFontStyle(), s.FontWeight(s.Semibold), s.Grow(1), s.MinWidth(0), s.SingleLine(true),
 										)
-										m.Badge(chapterStatusToLabel(string(chRef.Status))).Style(s.NoShrink(true))
 									})
 								})
 							}
@@ -366,7 +365,7 @@ func (a *App) outlineView() {
 							m.TextArea(a.OutlineSummaryDraft).
 								Placeholder("输入本章大纲与剧情要点（支持 Markdown）...").
 								Lines(4, 100).
-								Style(s.Width(s.Fill), s.MinHeight(120), a.contentFontStyle())
+								Style(s.Width(s.Fill), s.MinHeight(120), a.inputFontStyle())
 							m.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
 								m.PrimaryButton("保存大纲").OnClick(func() { a.SaveOutlineChapterSummary() })
 							})
@@ -403,16 +402,16 @@ func (a *App) settingsView() {
 			m.Column().Style(a.cardStyle(), s.Background(a.colors.BgBase)).Children(func() {
 				m.Text("工作区与保存策略").Style(a.uiHeading())
 				settingRow("本地工作区目录", func() {
-					m.TextInput(a.SettingWorkspace).Style(s.Grow(1))
+					m.TextInput(a.SettingWorkspace).Style(s.Grow(1), a.inputFontStyle())
 				})
 				settingRow("章节保存模式", func() {
 					m.Select(a.SettingSaveMode, saveModeOptions()).Label("章节保存模式").Style(s.Grow(1))
 				})
 				settingRow("定时保存间隔（秒）", func() {
-					m.TextInput(a.SettingIntervalSec).Placeholder("5 - 3600").Style(s.Width(120))
+					m.TextInput(a.SettingIntervalSec).Placeholder("5 - 3600").Style(s.Width(120), a.inputFontStyle())
 				})
 				settingRow("单章历史副本上限", func() {
-					m.TextInput(a.SettingMaxSnaps).Placeholder("默认 10").Style(s.Width(120))
+					m.TextInput(a.SettingMaxSnaps).Placeholder("默认 10").Style(s.Width(120), a.inputFontStyle())
 				})
 				settingRow("界面外观主题", func() {
 					m.Select(a.SettingThemeMode, themeModeOptions()).Label("界面外观主题").Style(s.Width(200))
@@ -432,19 +431,19 @@ func (a *App) settingsView() {
 					m.Select(a.SettingAIProvider, providerOptions()).Label("默认 AI 引擎").Style(s.Width(200))
 				})
 				settingRow("DeepSeek 接口地址", func() {
-					m.TextInput(a.SettingDSBaseURL).Placeholder("https://api.deepseek.com").Style(s.Grow(1))
+					m.TextInput(a.SettingDSBaseURL).Placeholder("https://api.deepseek.com").Style(s.Grow(1), a.inputFontStyle())
 				})
 				settingRow("DeepSeek API Key", func() {
-					m.TextInput(a.SettingDSAPIKey).Password(true).Placeholder("请输入 DeepSeek API Key").Style(s.Grow(1))
+					m.TextInput(a.SettingDSAPIKey).Password(true).Placeholder("请输入 DeepSeek API Key").Style(s.Grow(1), a.inputFontStyle())
 				})
 				settingRow("DeepSeek 模型名称", func() {
-					m.TextInput(a.SettingDSModel).Placeholder("deepseek-chat").Style(s.Grow(1))
+					m.TextInput(a.SettingDSModel).Placeholder("deepseek-chat").Style(s.Grow(1), a.inputFontStyle())
 				})
 				settingRow("Agy CLI 程序路径", func() {
-					m.TextInput(a.SettingAgyBinary).Placeholder("/Users/.../.local/bin/agy").Style(s.Grow(1))
+					m.TextInput(a.SettingAgyBinary).Placeholder("/Users/.../.local/bin/agy").Style(s.Grow(1), a.inputFontStyle())
 				})
 				settingRow("Agy CLI 附加参数", func() {
-					m.TextInput(a.SettingAgyExtraArgs).Placeholder("--model gemini-4-carbon-medium --print-timeout 120s").Style(s.Grow(1))
+					m.TextInput(a.SettingAgyExtraArgs).Placeholder("--model gemini-4-carbon-medium --print-timeout 120s").Style(s.Grow(1), a.inputFontStyle())
 				})
 			})
 
@@ -452,22 +451,22 @@ func (a *App) settingsView() {
 			m.Column().Style(a.cardStyle(), s.Background(a.colors.BgBase)).Children(func() {
 				m.Text("云端增量同步（OSS / S3 / R2）").Style(a.uiHeading())
 				settingRow("服务端点 (Endpoint)", func() {
-					m.TextInput(a.SettingOSSEndpoint).Placeholder("域名或 HTTPS 地址").Style(s.Grow(1))
+					m.TextInput(a.SettingOSSEndpoint).Placeholder("域名或 HTTPS 地址").Style(s.Grow(1), a.inputFontStyle())
 				})
 				settingRow("存储桶 (Bucket)", func() {
-					m.TextInput(a.SettingOSSBucket).Style(s.Grow(1))
+					m.TextInput(a.SettingOSSBucket).Style(s.Grow(1), a.inputFontStyle())
 				})
 				settingRow("工作区前缀", func() {
-					m.TextInput(a.SettingOSSPrefix).Placeholder("同一工作区的设备填写相同前缀").Style(s.Grow(1))
+					m.TextInput(a.SettingOSSPrefix).Placeholder("同一工作区的设备填写相同前缀").Style(s.Grow(1), a.inputFontStyle())
 				})
 				settingRow("区域 (Region)", func() {
-					m.TextInput(a.SettingOSSRegion).Placeholder("auto 或 ap-guangzhou").Style(s.Grow(1))
+					m.TextInput(a.SettingOSSRegion).Placeholder("auto 或 ap-guangzhou").Style(s.Grow(1), a.inputFontStyle())
 				})
 				settingRow("AccessKey ID", func() {
-					m.TextInput(a.SettingOSSAK).Style(s.Grow(1))
+					m.TextInput(a.SettingOSSAK).Style(s.Grow(1), a.inputFontStyle())
 				})
 				settingRow("AccessKey Secret", func() {
-					m.TextInput(a.SettingOSSSK).Password(true).Style(s.Grow(1))
+					m.TextInput(a.SettingOSSSK).Password(true).Style(s.Grow(1), a.inputFontStyle())
 				})
 			})
 
@@ -475,7 +474,7 @@ func (a *App) settingsView() {
 			m.Column().Style(a.cardStyle(), s.Background(a.colors.BgBase)).Children(func() {
 				m.Text("软件检查与自动更新（GitHub Releases）").Style(a.uiHeading())
 				settingRow("GitHub 仓库", func() {
-					m.TextInput(a.SettingUpdateRepo).Placeholder("gzp233/goWrite").Style(s.Grow(1))
+					m.TextInput(a.SettingUpdateRepo).Placeholder("gzp233/goWrite").Style(s.Grow(1), a.inputFontStyle())
 				})
 				m.Checkbox(a.SettingAutoUpdate, "启动时自动检查 GitHub Releases 更新")
 				m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {

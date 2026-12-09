@@ -219,24 +219,77 @@ func TestSummaryAndReviewAndGenerationParsers(t *testing.T) {
 		t.Fatalf("unexpected generated world entry: %+v err=%v", worldObj, err)
 	}
 
-	styleRaw := "```json\n[{\"title\":\"三段内出冲突\",\"category\":\"开篇节奏\",\"content\":\"前300字必须出现矛盾\"},{\"title\":\"动作代替总结\",\"category\":\"画面感\",\"content\":\"少写愤怒，写攥紧指节\"}]\n```"
-	styles, err := ParseExtractedStyleGuides(styleRaw)
-	if err != nil || len(styles) != 2 || !styles[0].Enabled {
-		t.Fatalf("unexpected extracted style guides: %+v err=%v", styles, err)
+	rulesRaw := "```json\n[{\"title\":\"三段内出冲突\",\"scope\":\"chapter\",\"category\":\"开篇节奏\",\"severity\":\"warn\",\"description\":\"前300字必须出现矛盾\"},{\"title\":\"战力体系前后一致\",\"scope\":\"cross_chapter\",\"category\":\"跨章逻辑\",\"severity\":\"high\",\"description\":\"跨大境界不得无铺垫碾压\"}]\n```"
+	rules, err := ParseExtractedRules(rulesRaw)
+	if err != nil || len(rules) != 2 || rules[0].EffectiveScope() != model.RuleScopeChapter || rules[1].EffectiveScope() != model.RuleScopeCrossChapter {
+		t.Fatalf("unexpected extracted rules: %+v err=%v", rules, err)
 	}
 
-	tabooRaw := `[{"title":"无脑反派送经验","category":"人设毒点","severity":"high","description":"反派智商不能集体下线"}]`
-	taboos, err := ParseExtractedTabooRules(tabooRaw)
-	if err != nil || len(taboos) != 1 || taboos[0].Severity != "high" {
-		t.Fatalf("unexpected extracted taboos: %+v err=%v", taboos, err)
+	reqSingle := BuildUnifiedCheckPrompt(ContextBundle{}, &model.Chapter{ID: "c1", Title: "T", Body: "正文"}, "", model.RuleScopeChapter, rules, "重点检查主角语气")
+	if !strings.Contains(reqSingle.Messages[0].Content, "三段内出冲突") ||
+		strings.Contains(reqSingle.Messages[0].Content, "战力体系前后一致") ||
+		!strings.Contains(reqSingle.Messages[0].Content, "重点检查主角语气") {
+		t.Fatalf("unexpected single-chapter check prompt:\n%s", reqSingle.Messages[0].Content)
+	}
+	if strings.Contains(reqSingle.SystemPrompt, "### 优化改写") || !strings.Contains(reqSingle.SystemPrompt, "### 检查结果") {
+		t.Fatalf("expected rule-by-rule check prompt without full rewrite:\n%s", reqSingle.SystemPrompt)
 	}
 
-	reqTaboo := BuildTabooCheckPrompt(ContextBundle{}, &model.Chapter{ID: "c1", Title: "T", Body: "正文"}, "", taboos)
-	if !strings.Contains(reqTaboo.Messages[0].Content, "无脑反派送经验") {
-		t.Fatalf("expected enabled taboo injected into prompt")
+	reqMulti := BuildUnifiedCheckPrompt(ContextBundle{}, &model.Chapter{ID: "c1", Title: "T", Body: "正文"}, "", model.RuleScopeCrossChapter, rules, "")
+	if !strings.Contains(reqMulti.Messages[0].Content, "战力体系前后一致") ||
+		strings.Contains(reqMulti.Messages[0].Content, "三段内出冲突") {
+		t.Fatalf("unexpected cross-chapter check prompt:\n%s", reqMulti.Messages[0].Content)
 	}
-	reqStyle := BuildStyleCheckPrompt(ContextBundle{}, &model.Chapter{ID: "c1", Title: "T", Body: "正文"}, "", styles)
-	if !strings.Contains(reqStyle.Messages[0].Content, "三段内出冲突") {
-		t.Fatalf("expected enabled style guide injected into prompt")
+	if strings.Contains(reqMulti.SystemPrompt, "### 优化改写") || !strings.Contains(reqMulti.SystemPrompt, "### 检查结果") {
+		t.Fatalf("expected multi-chapter prompt without full rewrite:\n%s", reqMulti.SystemPrompt)
+	}
+
+	parsedIssues := ParseCheckIssues("### 检查结果\n- 【三段内出冲突｜通过】开头已直接交代悬念。\n2. 【战力体系｜需修改】建议补充灵力反噬代价。")
+	if len(parsedIssues) != 2 || parsedIssues[0].Evidence != "三段内出冲突｜通过" || parsedIssues[1].Evidence != "战力体系｜需修改" {
+		t.Fatalf("unexpected ParseCheckIssues output: %+v", parsedIssues)
+	}
+}
+
+func TestMultiChapterContextIncludesWorldTimelineWithoutFutureLeak(t *testing.T) {
+	book := &model.Book{
+		ID: "b1",
+		Volumes: []model.Volume{
+			{ID: "v1", Name: "V1", ChapterIDs: []string{"ch_1", "ch_2", "ch_3"}},
+		},
+	}
+	chapters := []*model.Chapter{
+		{ID: "ch_1", Title: "第1章", Summary: "第一章摘要", Characters: []string{"c_prev"}},
+		{ID: "ch_2", Title: "第2章", Body: "当前章正文"},
+		{ID: "ch_3", Title: "第3章", Summary: "未来章摘要"},
+	}
+	chars := []*model.Character{
+		{
+			ID: "c_prev", Name: "前文角色",
+			StateLog: []model.StateLogEntry{
+				{ChapterID: "ch_1", ChapterSeq: 1, Label: "重伤垂危"},
+				{ChapterID: "ch_3", ChapterSeq: 3, Label: "未来恢复巅峰"},
+			},
+		},
+	}
+	worlds := []*model.WorldEntry{
+		{ID: "w1", Category: "修炼体系", Title: "灵力规则", Content: "不可跨阶施法"},
+	}
+	extras := ContextExtras{
+		PrecedingCount:  5,
+		IncludeAllWorld: true,
+		Timeline: []model.TimelineEvent{
+			{ID: "tl_1", Anchor: "初春", Event: "过去事件", ChapterID: "ch_1"},
+			{ID: "tl_3", Anchor: "盛夏", Event: "未来事件", ChapterID: "ch_3"},
+		},
+	}
+	b := AssembleContextWithExtras(book, chapters, chapters[1], chars, worlds, nil, "", extras)
+	if !strings.Contains(b.PromptText, "第一章摘要") ||
+		!strings.Contains(b.PromptText, "重伤垂危") ||
+		!strings.Contains(b.PromptText, "灵力规则") ||
+		!strings.Contains(b.PromptText, "过去事件") {
+		t.Fatalf("expected multi-chapter context fields present:\n%s", b.PromptText)
+	}
+	if strings.Contains(b.PromptText, "未来恢复巅峰") || strings.Contains(b.PromptText, "未来事件") {
+		t.Fatalf("future chapter state or timeline leaked into multi-chapter context:\n%s", b.PromptText)
 	}
 }

@@ -44,17 +44,11 @@ func (a *App) syncMasterDetailSelections() {
 	} else {
 		a.selectTimelineByID("")
 	}
-	styles := a.StyleGuides.Peek()
-	if len(styles) > 0 {
-		a.selectStyleByID(styles[0].ID)
+	rules := a.Rules.Peek()
+	if len(rules) > 0 {
+		a.selectRuleByID(rules[0].ID)
 	} else {
-		a.selectStyleByID("")
-	}
-	taboos := a.TabooRules.Peek()
-	if len(taboos) > 0 {
-		a.selectTabooByID(taboos[0].ID)
-	} else {
-		a.selectTabooByID("")
+		a.selectRuleByID("")
 	}
 }
 
@@ -563,7 +557,7 @@ func (a *App) charactersView() {
 							)
 							m.Button("收起").OnClick(func() { a.CharAIPanelOpen.Set(false) }).Style(a.uiSmall())
 						})
-						m.TextArea(a.CharAIPrompt).Placeholder("输入角色定位、性格、金手指或与主角的关系要求...").Lines(2, 5).Style(s.Width(s.Fill), a.contentFontStyle())
+						m.TextArea(a.CharAIPrompt).Placeholder("输入角色定位、性格、金手指或与主角的关系要求...").Lines(2, 5).Style(s.Width(s.Fill), a.inputFontStyle())
 						m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 							m.Show(a.CharAIBusy.Get, func() {
 								m.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
@@ -706,7 +700,7 @@ func (a *App) charactersView() {
 
 func (a *App) characterFormDialog() {
 	m.Dialog(a.CharDialogOpen, func(panel m.Element) {
-		panel.Style(a.dialogPanelStyle(680))
+		panel.Style(a.dialogPanelStyle(860))
 		m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 			m.Text(func() string {
 				if a.CharDialogMode.Get() == "create" {
@@ -717,38 +711,38 @@ func (a *App) characterFormDialog() {
 			m.Button("取消").OnClick(func() { a.CharDialogOpen.Set(false) })
 		})
 
-		m.ScrollView().Style(s.Grow(1), s.MaxHeight(460), s.Width(s.Fill)).Children(func() {
+		m.ScrollView().Style(s.Grow(1), s.MinHeight(420), s.MaxHeight(640), s.Width(s.Fill)).Children(func() {
 			m.Column().Style(s.Width(s.Fill), s.Gap(10), s.Padding(2)).Children(func() {
 				m.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 					m.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
 						m.Text("姓名 *").Style(a.uiSmall(), s.TextColor(a.colors.TextSecondary))
-						m.TextInput(a.CharFormName).MaxLength(40).Placeholder("例如：林渊").Style(s.Width(s.Fill), a.contentFontStyle())
+						m.TextInput(a.CharFormName).MaxLength(40).Placeholder("例如：林渊").Style(s.Width(s.Fill), a.inputFontStyle())
 					})
 					m.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
 						m.Text("境界 / 身份定位").Style(a.uiSmall(), s.TextColor(a.colors.TextSecondary))
-						m.TextInput(a.CharFormRealm).MaxLength(60).Placeholder("例如：筑基期大圆满").Style(s.Width(s.Fill), a.contentFontStyle())
+						m.TextInput(a.CharFormRealm).MaxLength(60).Placeholder("例如：筑基期大圆满").Style(s.Width(s.Fill), a.inputFontStyle())
 					})
 				})
 
 				m.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 					m.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
 						m.Text("角色标签（逗号或顿号分隔）").Style(a.uiSmall(), s.TextColor(a.colors.TextSecondary))
-						m.TextInput(a.CharFormTags).Placeholder("男主角、剑修").Style(s.Width(s.Fill), a.contentFontStyle())
+						m.TextInput(a.CharFormTags).Placeholder("男主角、剑修").Style(s.Width(s.Fill), a.inputFontStyle())
 					})
 					m.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
 						m.Text("随身器物（逗号或顿号分隔）").Style(a.uiSmall(), s.TextColor(a.colors.TextSecondary))
-						m.TextInput(a.CharFormWeapons).Placeholder("断铁剑").Style(s.Width(s.Fill), a.contentFontStyle())
+						m.TextInput(a.CharFormWeapons).Placeholder("断铁剑").Style(s.Width(s.Fill), a.inputFontStyle())
 					})
 				})
 
 				m.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 					m.Text("当前状态摘要").Style(a.uiSmall(), s.TextColor(a.colors.TextSecondary))
-					m.TextInput(a.CharFormState).MaxLength(120).Placeholder("例如：左手缺食指 / 初次登场").Style(s.Width(s.Fill), a.contentFontStyle())
+					m.TextInput(a.CharFormState).MaxLength(120).Placeholder("例如：左手缺食指 / 初次登场").Style(s.Width(s.Fill), a.inputFontStyle())
 				})
 
 				m.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 					m.Text("人物小传与设定细则（支持 Markdown）").Style(a.uiSmall(), s.TextColor(a.colors.TextSecondary))
-					m.TextArea(a.CharFormBio).Lines(4, 14).Style(s.Width(s.Fill), a.contentFontStyle())
+					m.TextArea(a.CharFormBio).Lines(6, 18).Style(s.Width(s.Fill), a.inputFontStyle())
 				})
 
 				m.Dynamic(func() {
@@ -783,7 +777,7 @@ func (a *App) characterFormDialog() {
 							if len(chapLabels) > 0 {
 								m.Select(a.CharNewStateChapter, chapLabels).Label("所属章节").Style(s.Width(190))
 							}
-							m.TextInput(a.CharNewStateText).Placeholder("输入该章状态变化...").Style(s.Grow(1), a.contentFontStyle())
+							m.TextInput(a.CharNewStateText).Placeholder("输入该章状态变化...").Style(s.Grow(1), a.inputFontStyle())
 							m.Button("＋ 追加状态").OnClick(func() { a.AppendSelectedCharStateLog() })
 						})
 					})
@@ -1134,7 +1128,7 @@ func (a *App) worldView() {
 							)
 							m.Button("收起").OnClick(func() { a.WorldAIPanelOpen.Set(false) }).Style(a.uiSmall())
 						})
-						m.TextArea(a.WorldAIPrompt).Placeholder("输入设定方向（例如：设计宗门等级制度与晋升代价、高危禁地的法则限制...）").Lines(2, 5).Style(s.Width(s.Fill), a.contentFontStyle())
+						m.TextArea(a.WorldAIPrompt).Placeholder("输入设定方向（例如：设计宗门等级制度与晋升代价、高危禁地的法则限制...）").Lines(2, 5).Style(s.Width(s.Fill), a.inputFontStyle())
 						m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 							m.Show(a.WorldAIBusy.Get, func() {
 								m.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
@@ -1218,7 +1212,7 @@ func (a *App) worldView() {
 
 func (a *App) worldFormDialog() {
 	m.Dialog(a.WorldDialogOpen, func(panel m.Element) {
-		panel.Style(a.dialogPanelStyle(660))
+		panel.Style(a.dialogPanelStyle(840))
 		m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 			m.Text(func() string {
 				if a.WorldDialogMode.Get() == "create" {
@@ -1229,16 +1223,16 @@ func (a *App) worldFormDialog() {
 			m.Button("取消").OnClick(func() { a.WorldDialogOpen.Set(false) })
 		})
 
-		m.ScrollView().Style(s.Grow(1), s.MaxHeight(460), s.Width(s.Fill)).Children(func() {
+		m.ScrollView().Style(s.Grow(1), s.MinHeight(400), s.MaxHeight(640), s.Width(s.Fill)).Children(func() {
 			m.Column().Style(s.Width(s.Fill), s.Gap(10), s.Padding(2)).Children(func() {
 				m.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 					m.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
 						m.Text("词条标题 *（可用于 @引用）").Style(a.uiSmall(), s.TextColor(a.colors.TextSecondary))
-						m.TextInput(a.WorldFormTitle).MaxLength(60).Placeholder("例如：天元魔力与神识探查").Style(s.Width(s.Fill), a.contentFontStyle())
+						m.TextInput(a.WorldFormTitle).MaxLength(60).Placeholder("例如：天元魔力与神识探查").Style(s.Width(s.Fill), a.inputFontStyle())
 					})
 					m.Column().Style(s.Width(180), s.Gap(4)).Children(func() {
 						m.Text("分类").Style(a.uiSmall(), s.TextColor(a.colors.TextSecondary))
-						m.TextInput(a.WorldFormCategory).MaxLength(24).Placeholder("修炼体系").Style(s.Width(s.Fill), a.contentFontStyle())
+						m.TextInput(a.WorldFormCategory).MaxLength(24).Placeholder("修炼体系").Style(s.Width(s.Fill), a.inputFontStyle())
 					})
 				})
 
@@ -1251,7 +1245,7 @@ func (a *App) worldFormDialog() {
 
 				m.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 					m.Text("规则与体系细则（支持 Markdown）").Style(a.uiSmall(), s.TextColor(a.colors.TextSecondary))
-					m.TextArea(a.WorldFormContent).Lines(6, 18).Style(s.Width(s.Fill), a.contentFontStyle())
+					m.TextArea(a.WorldFormContent).Lines(8, 22).Style(s.Width(s.Fill), a.inputFontStyle())
 				})
 			})
 		})
@@ -1574,7 +1568,7 @@ func (a *App) foreshadowingView() {
 
 func (a *App) foreshadowFormDialog() {
 	m.Dialog(a.FSDialogOpen, func(panel m.Element) {
-		panel.Style(a.dialogPanelStyle(640))
+		panel.Style(a.dialogPanelStyle(840))
 		m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 			m.Text(func() string {
 				if a.FSDialogMode.Get() == "create" {
@@ -1585,11 +1579,11 @@ func (a *App) foreshadowFormDialog() {
 			m.Button("取消").OnClick(func() { a.FSDialogOpen.Set(false) })
 		})
 
-		m.ScrollView().Style(s.Grow(1), s.MaxHeight(440), s.Width(s.Fill)).Children(func() {
+		m.ScrollView().Style(s.Grow(1), s.MinHeight(400), s.MaxHeight(640), s.Width(s.Fill)).Children(func() {
 			m.Column().Style(s.Width(s.Fill), s.Gap(10), s.Padding(2)).Children(func() {
 				m.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 					m.Text("伏笔标题 *").Style(a.uiSmall(), s.TextColor(a.colors.TextSecondary))
-					m.TextInput(a.FSFormTitle).MaxLength(60).Placeholder("例如：断铁剑的魔力阻断").Style(s.Width(s.Fill), a.contentFontStyle())
+					m.TextInput(a.FSFormTitle).MaxLength(60).Placeholder("例如：断铁剑的魔力阻断").Style(s.Width(s.Fill), a.inputFontStyle())
 				})
 
 				m.Dynamic(func() {
@@ -1636,7 +1630,7 @@ func (a *App) foreshadowFormDialog() {
 
 				m.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 					m.Text("伏笔硬性规则与回收条件（支持 Markdown）").Style(a.uiSmall(), s.TextColor(a.colors.TextSecondary))
-					m.TextArea(a.FSFormRule).Lines(5, 14).Style(s.Width(s.Fill), a.contentFontStyle())
+					m.TextArea(a.FSFormRule).Lines(6, 18).Style(s.Width(s.Fill), a.inputFontStyle())
 				})
 			})
 		})
@@ -1663,6 +1657,7 @@ func (a *App) foreshadowFormDialog() {
 
 func (a *App) selectTimelineByID(id string) {
 	a.SelectedTimelineID.Set(id)
+	a.TimelineEditing.Set(false)
 	for _, ev := range a.Timeline.Peek() {
 		if ev.ID == id {
 			a.TLFormAnchor.Set(ev.Anchor)
@@ -1723,6 +1718,7 @@ func (a *App) CreateTimelineEvent() {
 	}
 	a.Timeline.Set(list)
 	a.selectTimelineByID(id)
+	a.TimelineEditing.Set(true)
 	a.toast("已新增时间线事件")
 }
 
@@ -1752,6 +1748,7 @@ func (a *App) SaveSelectedTimelineEvent() {
 		return
 	}
 	a.Timeline.Set(list)
+	a.TimelineEditing.Set(false)
 	a.toast("已保存时间节点「" + ev.Anchor + "」")
 }
 
@@ -1842,34 +1839,75 @@ func (a *App) timelineView() {
 				list := a.Timeline.Get()
 				if idx < 0 || idx >= len(list) {
 					m.Column().Style(a.cardStyle(), s.Background(a.colors.BgBase)).Children(func() {
-						m.Text("请在左侧选择一个时间节点进行编辑。").Style(a.uiBody(), s.TextColor(a.colors.TextSecondary))
+						m.Text("请在左侧选择一个时间节点查看详情。").Style(a.uiBody(), s.TextColor(a.colors.TextSecondary))
 					})
 					return
 				}
 				ev := list[idx]
+				editing := a.TimelineEditing.Get()
+				charNameByID := make(map[string]string, len(a.Characters.Get()))
+				for _, c := range a.Characters.Get() {
+					charNameByID[c.ID] = c.Name
+				}
+
+				if !editing {
+					m.Column().Style(a.cardStyle(), s.Background(a.colors.BgBase)).Children(func() {
+						m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+							title := ev.Anchor
+							if title == "" {
+								title = "时间线节点"
+							}
+							m.Text(title).Style(a.uiTitle(), s.Grow(1), s.MinWidth(0)).Selectable()
+							m.Button("上移").Disabled(func() bool { return idx == 0 }).OnClick(func() { a.MoveSelectedTimelineEvent(-1) }).Style(a.uiSmall())
+							m.Button("下移").Disabled(func() bool { return idx >= len(list)-1 }).OnClick(func() { a.MoveSelectedTimelineEvent(1) }).Style(a.uiSmall())
+							m.Button("复制").OnClick(func() {
+								a.copyToClipboard(fmt.Sprintf("[%s] %s（%s）", ev.Anchor, ev.Event, a.chapterDisplayNum(ev.ChapterID)), "时间节点")
+							}).Style(a.uiSmall())
+							m.Button("跳转正文 →").OnClick(func() {
+								if ev.ChapterID != "" {
+									a.selectChapter(ev.ChapterID, true)
+									a.ActiveView.Set(ViewEditor)
+								}
+							}).Style(a.uiSmall())
+							m.Button("删除").OnClick(func() { a.DeleteSelectedTimelineEvent() }).Style(a.uiSmall(), s.TextColor(a.colors.AccentWarning))
+							m.PrimaryButton("编辑").OnClick(func() {
+								a.selectTimelineByID(ev.ID)
+								a.TimelineEditing.Set(true)
+							})
+						})
+
+						m.Row().Style(s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
+							if ev.ChapterID != "" {
+								m.Badge("关联章节：" + a.chapterDisplayNum(ev.ChapterID))
+							}
+							for _, cid := range ev.Characters {
+								if name := charNameByID[cid]; name != "" {
+									m.Badge("角色：" + name)
+								}
+							}
+						})
+
+						m.Column().Style(s.Width(s.Fill), s.Padding(12), s.Radius(6), s.Background(a.colors.BgCard), s.BorderWidth(1), s.BorderColor(a.colors.BorderSubtle)).Children(func() {
+							a.markdownViewer(func() string { return ev.Event }, "暂无事件描述，点击右上角「编辑」补充。")
+						})
+					})
+					return
+				}
+
 				chapLabels, _ := a.chapterSelectLabels()
 				m.Column().Style(a.cardStyle(), s.Background(a.colors.BgBase)).Children(func() {
-					m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-						m.Text("时间线节点详情").Style(a.uiHeading(), s.Grow(1))
-						m.Button("上移").Disabled(func() bool { return idx == 0 }).OnClick(func() { a.MoveSelectedTimelineEvent(-1) }).Style(a.uiSmall())
-						m.Button("下移").Disabled(func() bool { return idx >= len(list)-1 }).OnClick(func() { a.MoveSelectedTimelineEvent(1) }).Style(a.uiSmall())
-						m.Button("复制").OnClick(func() {
-							a.copyToClipboard(fmt.Sprintf("[%s] %s（%s）", ev.Anchor, ev.Event, a.chapterDisplayNum(ev.ChapterID)), "时间节点")
+					m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+						m.Text("编辑时间线节点").Style(a.uiHeading(), s.Grow(1))
+						m.Button("取消").OnClick(func() {
+							a.selectTimelineByID(ev.ID)
 						}).Style(a.uiSmall())
-						m.Button("跳转正文 →").OnClick(func() {
-							if ev.ChapterID != "" {
-								a.selectChapter(ev.ChapterID, true)
-								a.ActiveView.Set(ViewEditor)
-							}
-						}).Style(a.uiSmall())
-						m.Button("删除").OnClick(func() { a.DeleteSelectedTimelineEvent() }).Style(a.uiSmall(), s.TextColor(a.colors.AccentWarning))
 						m.PrimaryButton("保存修改").OnClick(func() { a.SaveSelectedTimelineEvent() })
 					})
 
 					m.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 						m.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
 							m.Text("时间锚点（可用于 @引用）").Style(a.uiSmall(), s.TextColor(a.colors.TextSecondary))
-							m.TextInput(a.TLFormAnchor).Style(s.Width(s.Fill), a.contentFontStyle())
+							m.TextInput(a.TLFormAnchor).Style(s.Width(s.Fill), a.inputFontStyle())
 						})
 						m.Column().Style(s.Width(240), s.Gap(4)).Children(func() {
 							m.Text("关联章节").Style(a.uiSmall(), s.TextColor(a.colors.TextSecondary))
@@ -1881,7 +1919,7 @@ func (a *App) timelineView() {
 
 					m.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 						m.Text("关键事件描述").Style(a.uiSmall(), s.TextColor(a.colors.TextSecondary))
-						m.TextArea(a.TLFormEvent).Lines(4, 10).Style(s.Width(s.Fill), a.contentFontStyle())
+						m.TextArea(a.TLFormEvent).Lines(4, 10).Style(s.Width(s.Fill), a.inputFontStyle())
 					})
 
 					m.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {

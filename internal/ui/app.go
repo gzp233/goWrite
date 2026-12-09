@@ -19,7 +19,6 @@ import (
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	m "github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/richtext"
 
 	"github.com/gzp233/goWrite/internal/ai"
 	"github.com/gzp233/goWrite/internal/assets"
@@ -42,17 +41,8 @@ const (
 	ViewForeshadowing ViewKind = "foreshadowing"
 	ViewTimeline      ViewKind = "timeline"
 	ViewOutline       ViewKind = "outline"
-	ViewStyleGuide    ViewKind = "style_guide"
-	ViewTaboos        ViewKind = "taboos"
+	ViewRules         ViewKind = "rules"
 	ViewSettings      ViewKind = "settings"
-)
-
-type ReviewKind string
-
-const (
-	ReviewKindLogic ReviewKind = "logic"
-	ReviewKindTaboo ReviewKind = "taboo"
-	ReviewKindStyle ReviewKind = "style"
 )
 
 // App holds reactive state and services for the GoWrite native UI window.
@@ -61,6 +51,7 @@ type App struct {
 	CfgPath    string
 	Repo       *store.FSRepo
 	Snaps      *store.SnapshotStore
+	AICache    *store.AICacheStore
 	Index      *store.SQLiteIndex
 	Watcher    *store.Watcher
 	Win        *mygo.Window
@@ -77,8 +68,7 @@ type App struct {
 	WorldEntries    *m.Signal[[]*model.WorldEntry]
 	Foreshadows     *m.Signal[[]model.Foreshadowing]
 	Timeline        *m.Signal[[]model.TimelineEvent]
-	StyleGuides     *m.Signal[[]model.StyleGuide]
-	TabooRules      *m.Signal[[]model.TabooRule]
+	Rules           *m.Signal[[]model.Rule]
 	ActiveView      *m.Signal[ViewKind]
 
 	// Editor & Toolbar signals
@@ -111,22 +101,28 @@ type App struct {
 
 	// AI Review & Assistant signals
 	AIProviderChoice    *m.Signal[string] // DeepSeek | Agy CLI
+	InspectorTab        *m.Signal[int]    // 0: 辅助, 1: 摘要, 2: 检查
 	AIQuickPrompt       *m.Signal[string]
 	AIQuickOutput       *m.Signal[string]
 	AIQuickBusy         *m.Signal[bool]
 	SummaryBusy         *m.Signal[bool]
-	SummaryExpanded     *m.Signal[bool]
 	SummaryEditing      *m.Signal[bool]
 	SummaryStateChanges *m.Signal[[]ai.SuggestedStateChange]
-	ReviewKind          *m.Signal[ReviewKind]
-	ReviewOpen          *m.Signal[bool]
-	ReviewTitle         *m.Signal[string]
-	ReviewProvider      *m.Signal[string]
-	ReviewPills         *m.Signal[[]string]
-	ReviewConflicts     *m.Signal[[]editor.ConflictItem]
-	ReviewSegments      *m.Signal[[]editor.DiffSegment]
-	ReviewProposed      *m.Signal[string]
+	CheckScope          *m.Signal[model.RuleScope]
+	CheckRecentN        *m.Signal[string]
+	CheckExtraInput     *m.Signal[string]
+	CheckBusyScope      *m.Signal[model.RuleScope]
+	SingleCheckResult   *m.Signal[*store.CheckCacheEntry]
+	MultiCheckResult    *m.Signal[*store.CheckCacheEntry]
 	ReviewBusy          *m.Signal[bool]
+
+	// In-chapter Find & Replace signals
+	FindOpen         *m.Signal[bool]
+	FindQuery        *m.Signal[string]
+	ReplaceText      *m.Signal[string]
+	FindMatches      *m.Signal[[]editor.RuneRange]
+	FindCurrent      *m.Signal[int]
+	FindHighlightVer *m.Signal[int]
 
 	// @Mention autocomplete signals for AIQuickPrompt
 	MentionOpen       *m.Signal[bool]
@@ -179,40 +175,30 @@ type App struct {
 	FSFormRule            *m.Signal[string]
 
 	SelectedTimelineID    *m.Signal[string]
+	TimelineEditing       *m.Signal[bool]
 	TLFormAnchor          *m.Signal[string]
 	TLFormEvent           *m.Signal[string]
 	TLFormChapter         *m.Signal[string]
 	TLFormCharIDs         *m.Signal[[]string]
 
-	SelectedStyleID       *m.Signal[string]
-	StyleFormTitle        *m.Signal[string]
-	StyleFormCategory     *m.Signal[string]
-	StyleFormEnabled      *m.Signal[bool]
-	StyleFormSource       *m.Signal[string]
-	StyleFormContent      *m.Signal[string]
-	StyleExtractOpen      *m.Signal[bool]
-	StyleExtractSource    *m.Signal[string]
-	StyleExtractNote      *m.Signal[string]
-	StyleExtractBusy      *m.Signal[bool]
-	StyleExtractError     *m.Signal[string]
-	StyleExtractPreview   *m.Signal[[]ExtractedStyleItem]
-
-	SelectedTabooID       *m.Signal[string]
-	TabooFormTitle        *m.Signal[string]
-	TabooFormCategory     *m.Signal[string]
-	TabooFormSeverity     *m.Signal[string]
-	TabooFormEnabled      *m.Signal[bool]
-	TabooFormSource       *m.Signal[string]
-	TabooFormDesc         *m.Signal[string]
-	TabooExtractOpen      *m.Signal[bool]
-	TabooExtractSource    *m.Signal[string]
-	TabooExtractNote      *m.Signal[string]
-	TabooExtractBusy      *m.Signal[bool]
-	TabooExtractError     *m.Signal[string]
-	TabooExtractPreview   *m.Signal[[]ExtractedTabooItem]
+	SelectedRuleID        *m.Signal[string]
+	RuleEditing           *m.Signal[bool]
+	RuleScopeFilter       *m.Signal[string] // "全部" | "章内规则" | "跨章规则"
+	RuleFormTitle         *m.Signal[string]
+	RuleFormScope         *m.Signal[string] // "章内规则" | "跨章规则"
+	RuleFormCategory      *m.Signal[string]
+	RuleFormSeverity      *m.Signal[string] // "高危" | "提醒"
+	RuleFormEnabled       *m.Signal[bool]
+	RuleFormSource        *m.Signal[string]
+	RuleFormDesc          *m.Signal[string]
+	RuleExtractOpen       *m.Signal[bool]
+	RuleExtractSource     *m.Signal[string]
+	RuleExtractNote       *m.Signal[string]
+	RuleExtractBusy       *m.Signal[bool]
+	RuleExtractError      *m.Signal[string]
+	RuleExtractPreview    *m.Signal[[]ExtractedRuleItem]
 
 	TemplateSyncOpen      *m.Signal[bool]
-	TemplateSyncKind      *m.Signal[string] // "style" | "taboo"
 	TemplateGlobalItems   *m.Signal[[]TemplateChoiceItem]
 	TemplateSourceBook    *m.Signal[string]
 	TemplateBookItems     *m.Signal[[]TemplateChoiceItem]
@@ -286,9 +272,8 @@ type App struct {
 	StartUpdateInstall  func(*updater.StagedUpdate) error
 
 	// Non-signal state guarded by main thread / mutex
-	Bridge        *editor.Bridge
-	ReviewSession *editor.ReviewSession
-	colors        theme.ColorSet
+	Bridge      *editor.Bridge
+	colors      theme.ColorSet
 	startupOnce   sync.Once
 	tickerMu      sync.Mutex
 	autoTicker    *time.Ticker
@@ -399,12 +384,12 @@ func (a *App) CancelAICall() {
 	if call != nil {
 		call.cancel()
 		a.ReviewBusy.Set(false)
+		a.CheckBusyScope.Set("")
 		a.AIQuickBusy.Set(false)
 		a.SummaryBusy.Set(false)
 		a.CharAIBusy.Set(false)
 		a.WorldAIBusy.Set(false)
-		a.StyleExtractBusy.Set(false)
-		a.TabooExtractBusy.Set(false)
+		a.RuleExtractBusy.Set(false)
 	}
 }
 
@@ -543,6 +528,7 @@ func NewApp(cfg *config.Config, cfgPath string, repo *store.FSRepo, idx *store.S
 		CfgPath:             cfgPath,
 		Repo:                repo,
 		Snaps:               store.NewBookHistory(cfg.WorkspaceDir, cfg.MaxSnapshots),
+		AICache:             store.NewAICacheStore(cfg.WorkspaceDir),
 		Index:               idx,
 		Watcher:             watcher,
 		IconBitmap:          iconBmp,
@@ -556,8 +542,7 @@ func NewApp(cfg *config.Config, cfgPath string, repo *store.FSRepo, idx *store.S
 		WorldEntries:        m.NewSignalFunc([]*model.WorldEntry(nil), func(x, y []*model.WorldEntry) bool { return false }),
 		Foreshadows:         m.NewSignalFunc([]model.Foreshadowing(nil), func(x, y []model.Foreshadowing) bool { return false }),
 		Timeline:            m.NewSignalFunc([]model.TimelineEvent(nil), func(x, y []model.TimelineEvent) bool { return false }),
-		StyleGuides:         m.NewSignalFunc([]model.StyleGuide(nil), func(x, y []model.StyleGuide) bool { return false }),
-		TabooRules:          m.NewSignalFunc([]model.TabooRule(nil), func(x, y []model.TabooRule) bool { return false }),
+		Rules:               m.NewSignalFunc([]model.Rule(nil), func(x, y []model.Rule) bool { return false }),
 		ActiveView:          m.NewSignal(ViewEditor),
 		ChapterTitle:        m.NewSignal(""),
 		ChapterSummary:      m.NewSignal(""),
@@ -586,22 +571,26 @@ func NewApp(cfg *config.Config, cfgPath string, repo *store.FSRepo, idx *store.S
 		SyncStatus:          m.NewSignal("云同步就绪"),
 		Conflicts:           m.NewSignalFunc([]syncpkg.ConflictCopy(nil), func(x, y []syncpkg.ConflictCopy) bool { return false }),
 		AIProviderChoice:    m.NewSignal(providerToLabel(cfg.AI.DefaultProvider)),
+		InspectorTab:        m.NewSignal(0),
 		AIQuickPrompt:       m.NewSignal("检查本章描写与角色状态日志是否有矛盾？"),
 		AIQuickOutput:       m.NewSignal(""),
 		AIQuickBusy:         m.NewSignal(false),
 		SummaryBusy:         m.NewSignal(false),
-		SummaryExpanded:     m.NewSignal(false),
 		SummaryEditing:      m.NewSignal(false),
 		SummaryStateChanges: m.NewSignalFunc([]ai.SuggestedStateChange(nil), func(x, y []ai.SuggestedStateChange) bool { return false }),
-		ReviewKind:          m.NewSignal(ReviewKindLogic),
-		ReviewOpen:          m.NewSignal(false),
-		ReviewTitle:         m.NewSignal(""),
-		ReviewProvider:      m.NewSignal(""),
-		ReviewPills:         m.NewSignalFunc([]string(nil), func(x, y []string) bool { return false }),
-		ReviewConflicts:     m.NewSignalFunc([]editor.ConflictItem(nil), func(x, y []editor.ConflictItem) bool { return false }),
-		ReviewSegments:      m.NewSignalFunc([]editor.DiffSegment(nil), func(x, y []editor.DiffSegment) bool { return false }),
-		ReviewProposed:      m.NewSignal(""),
+		CheckScope:          m.NewSignal(model.RuleScopeChapter),
+		CheckRecentN:        m.NewSignal("5"),
+		CheckExtraInput:     m.NewSignal(""),
+		CheckBusyScope:      m.NewSignal(model.RuleScope("")),
+		SingleCheckResult:   m.NewSignalFunc[*store.CheckCacheEntry](nil, func(x, y *store.CheckCacheEntry) bool { return false }),
+		MultiCheckResult:    m.NewSignalFunc[*store.CheckCacheEntry](nil, func(x, y *store.CheckCacheEntry) bool { return false }),
 		ReviewBusy:          m.NewSignal(false),
+		FindOpen:            m.NewSignal(false),
+		FindQuery:           m.NewSignal(""),
+		ReplaceText:         m.NewSignal(""),
+		FindMatches:         m.NewSignalFunc([]editor.RuneRange(nil), func(x, y []editor.RuneRange) bool { return false }),
+		FindCurrent:         m.NewSignal(0),
+		FindHighlightVer:    m.NewSignal(0),
 		MentionOpen:         m.NewSignal(false),
 		MentionQuery:        m.NewSignal(""),
 		MentionAtRune:       m.NewSignal(0),
@@ -647,37 +636,28 @@ func NewApp(cfg *config.Config, cfgPath string, repo *store.FSRepo, idx *store.S
 		FSFormRelatedIDs:    m.NewSignalFunc([]string(nil), func(x, y []string) bool { return false }),
 		FSFormRule:          m.NewSignal(""),
 		SelectedTimelineID:  m.NewSignal(""),
+		TimelineEditing:     m.NewSignal(false),
 		TLFormAnchor:        m.NewSignal(""),
 		TLFormEvent:         m.NewSignal(""),
 		TLFormChapter:       m.NewSignal(""),
 		TLFormCharIDs:       m.NewSignalFunc([]string(nil), func(x, y []string) bool { return false }),
-		SelectedStyleID:     m.NewSignal(""),
-		StyleFormTitle:      m.NewSignal(""),
-		StyleFormCategory:   m.NewSignal(""),
-		StyleFormEnabled:    m.NewSignal(true),
-		StyleFormSource:     m.NewSignal(""),
-		StyleFormContent:    m.NewSignal(""),
-		StyleExtractOpen:    m.NewSignal(false),
-		StyleExtractSource:  m.NewSignal(""),
-		StyleExtractNote:    m.NewSignal(""),
-		StyleExtractBusy:    m.NewSignal(false),
-		StyleExtractError:   m.NewSignal(""),
-		StyleExtractPreview: m.NewSignalFunc([]ExtractedStyleItem(nil), func(x, y []ExtractedStyleItem) bool { return false }),
-		SelectedTabooID:     m.NewSignal(""),
-		TabooFormTitle:      m.NewSignal(""),
-		TabooFormCategory:   m.NewSignal(""),
-		TabooFormSeverity:   m.NewSignal("提醒"),
-		TabooFormEnabled:    m.NewSignal(true),
-		TabooFormSource:     m.NewSignal(""),
-		TabooFormDesc:       m.NewSignal(""),
-		TabooExtractOpen:    m.NewSignal(false),
-		TabooExtractSource:  m.NewSignal(""),
-		TabooExtractNote:    m.NewSignal(""),
-		TabooExtractBusy:    m.NewSignal(false),
-		TabooExtractError:   m.NewSignal(""),
-		TabooExtractPreview: m.NewSignalFunc([]ExtractedTabooItem(nil), func(x, y []ExtractedTabooItem) bool { return false }),
+		SelectedRuleID:      m.NewSignal(""),
+		RuleEditing:         m.NewSignal(false),
+		RuleScopeFilter:     m.NewSignal("全部"),
+		RuleFormTitle:       m.NewSignal(""),
+		RuleFormScope:       m.NewSignal("章内规则"),
+		RuleFormCategory:    m.NewSignal(""),
+		RuleFormSeverity:    m.NewSignal("提醒"),
+		RuleFormEnabled:     m.NewSignal(true),
+		RuleFormSource:      m.NewSignal(""),
+		RuleFormDesc:        m.NewSignal(""),
+		RuleExtractOpen:     m.NewSignal(false),
+		RuleExtractSource:   m.NewSignal(""),
+		RuleExtractNote:     m.NewSignal(""),
+		RuleExtractBusy:     m.NewSignal(false),
+		RuleExtractError:    m.NewSignal(""),
+		RuleExtractPreview:  m.NewSignalFunc([]ExtractedRuleItem(nil), func(x, y []ExtractedRuleItem) bool { return false }),
 		TemplateSyncOpen:    m.NewSignal(false),
-		TemplateSyncKind:    m.NewSignal("style"),
 		TemplateGlobalItems: m.NewSignalFunc([]TemplateChoiceItem(nil), func(x, y []TemplateChoiceItem) bool { return false }),
 		TemplateSourceBook:  m.NewSignal(""),
 		TemplateBookItems:   m.NewSignalFunc([]TemplateChoiceItem(nil), func(x, y []TemplateChoiceItem) bool { return false }),
@@ -816,7 +796,6 @@ func (a *App) bookStat(dirName string) BookStats {
 }
 func (a *App) clearBookState() {
 	a.CancelAICall()
-	a.ReviewSession = nil
 	a.CurrentBookDir.Set("")
 	a.CurrentBookName.Set("")
 	a.Chapters.Set(nil)
@@ -824,14 +803,12 @@ func (a *App) clearBookState() {
 	a.WorldEntries.Set(nil)
 	a.Foreshadows.Set(nil)
 	a.Timeline.Set(nil)
-	a.StyleGuides.Set(nil)
-	a.TabooRules.Set(nil)
+	a.Rules.Set(nil)
 	a.ActiveChapterID.Set("")
 	a.editorBook, a.editorFile, a.editorRevision = "", "", ""
 	a.ChapterTitle.Set("")
 	a.ChapterSummary.Set("")
 	a.ChapterStatus.Set(string(model.ChapterDrafting))
-	a.SummaryExpanded.Set(false)
 	a.SummaryEditing.Set(false)
 	a.SummaryStateChanges.Set(nil)
 	a.SelectedOutlineChapterID.Set("")
@@ -839,15 +816,19 @@ func (a *App) clearBookState() {
 	a.OutlineSummaryDraft.Set("")
 	a.Bridge.LoadMarkdown("")
 	a.Dirty.Set(false)
-	a.ReviewOpen.Set(false)
+	a.SingleCheckResult.Set(nil)
+	a.MultiCheckResult.Set(nil)
+	a.AIQuickOutput.Set("")
+	a.FindMatches.Set(nil)
+	a.FindCurrent.Set(0)
+	a.FindHighlightVer.Update(func(v int) int { return v + 1 })
 	a.SnapshotCount.Set(0)
 	a.HistoryList.Set(nil)
 	a.selectCharacterByID("")
 	a.selectWorldByID("")
 	a.selectForeshadowByID("")
 	a.selectTimelineByID("")
-	a.selectStyleByID("")
-	a.selectTabooByID("")
+	a.selectRuleByID("")
 	a.recomputeWordCount()
 }
 
@@ -859,8 +840,7 @@ type loadedBook struct {
 	worlds      []*model.WorldEntry
 	foreshadows []model.Foreshadowing
 	timeline    []model.TimelineEvent
-	styles      []model.StyleGuide
-	taboos      []model.TabooRule
+	rules       []model.Rule
 }
 
 func readBook(repo *store.FSRepo, dirName string) (*loadedBook, error) {
@@ -888,16 +868,12 @@ func readBook(repo *store.FSRepo, dirName string) (*loadedBook, error) {
 	if err != nil {
 		return nil, err
 	}
-	styles, err := repo.LoadStyleGuides(dirName)
-	if err != nil {
-		return nil, err
-	}
-	taboos, err := repo.LoadTabooRules(dirName)
+	rules, err := repo.LoadRules(dirName)
 	if err != nil {
 		return nil, err
 	}
 
-	return &loadedBook{book, chapters, broken, chars, worlds, fss, tl, styles, taboos}, nil
+	return &loadedBook{book, chapters, broken, chars, worlds, fss, tl, rules}, nil
 }
 
 func (a *App) loadBook(dirName string) error {
@@ -915,8 +891,6 @@ func (a *App) loadBook(dirName string) error {
 
 func (a *App) showBook(loaded *loadedBook) {
 	a.CancelAICall()
-	a.ReviewSession = nil
-	a.ReviewOpen.Set(false)
 	dirName := loaded.book.DirName
 	chapters := loaded.chapters
 	if len(loaded.broken) > 0 {
@@ -929,8 +903,7 @@ func (a *App) showBook(loaded *loadedBook) {
 	a.WorldEntries.Set(loaded.worlds)
 	a.Foreshadows.Set(loaded.foreshadows)
 	a.Timeline.Set(loaded.timeline)
-	a.StyleGuides.Set(loaded.styles)
-	a.TabooRules.Set(loaded.taboos)
+	a.Rules.Set(loaded.rules)
 
 	if a.Index != nil {
 		_ = a.Index.Rebuild(a.Repo, dirName)
@@ -946,6 +919,9 @@ func (a *App) showBook(loaded *loadedBook) {
 		a.SummaryStateChanges.Set(nil)
 		a.Bridge.LoadMarkdown("")
 		a.Dirty.Set(false)
+		a.SingleCheckResult.Set(nil)
+		a.MultiCheckResult.Set(nil)
+		a.AIQuickOutput.Set("")
 		a.recomputeWordCount()
 	}
 	a.syncMasterDetailSelections()
@@ -1104,7 +1080,6 @@ func (a *App) selectChapter(chapterID string, savePrevious bool) {
 
 func (a *App) showChapter(target *model.Chapter) {
 	a.CancelAICall()
-	a.ReviewSession = nil
 	a.editorBook, a.editorFile, a.editorRevision = a.CurrentBookDir.Peek(), target.FileName, target.DiskRevision
 	if book := a.currentBook(); book != nil {
 		duplicateBook := slices.ContainsFunc(a.Books.Peek(), func(other *model.Book) bool {
@@ -1117,8 +1092,8 @@ func (a *App) showChapter(target *model.Chapter) {
 		}
 	}
 	a.ReviewBusy.Set(false)
+	a.CheckBusyScope.Set("")
 	a.SummaryBusy.Set(false)
-	a.SummaryExpanded.Set(false)
 	a.SummaryEditing.Set(false)
 	a.SummaryStateChanges.Set(nil)
 	a.ActiveChapterID.Set(target.ID)
@@ -1128,7 +1103,8 @@ func (a *App) showChapter(target *model.Chapter) {
 	a.ChapterStatus.Set(string(target.Status))
 	a.Bridge.LoadMarkdown(target.Body)
 	a.Dirty.Set(false)
-	a.ReviewOpen.Set(false)
+	a.loadChapterAICache(a.editorBook, target.FileName)
+	a.RefreshChapterFind(false)
 	a.recomputeWordCount()
 	a.refreshSnapshotCount()
 	a.refreshCharChapterLink()
@@ -1402,21 +1378,186 @@ func (a *App) activeProvider() ai.Provider {
 }
 
 func (a *App) RunConflictCheck(selection string) {
-	a.RunReviewCheck(ReviewKindLogic, selection)
+	a.RunUnifiedCheck(selection)
 }
 
-func reviewKindTitle(kind ReviewKind) string {
-	switch kind {
-	case ReviewKindTaboo:
-		return "雷点规避体检"
-	case ReviewKindStyle:
-		return "文风规范体检"
-	default:
-		return "逻辑冲突体检"
+func (a *App) parsedCheckRecentN() int {
+	n, err := strconv.Atoi(strings.TrimSpace(a.CheckRecentN.Peek()))
+	if err != nil || n <= 0 {
+		return 5
 	}
+	if n > 50 {
+		return 50
+	}
+	return n
 }
 
-func (a *App) RunReviewCheck(kind ReviewKind, selection string) {
+func (a *App) activeRulesCount(scope model.RuleScope) int {
+	n := 0
+	for _, r := range a.Rules.Peek() {
+		if r.Enabled && r.EffectiveScope() == scope {
+			n++
+		}
+	}
+	return n
+}
+
+func (a *App) loadChapterAICache(bookDir, chapterFile string) {
+	if a.AICache == nil || bookDir == "" || chapterFile == "" {
+		a.SingleCheckResult.Set(nil)
+		a.MultiCheckResult.Set(nil)
+		a.AIQuickOutput.Set("")
+		return
+	}
+	cached, err := a.AICache.Load(bookDir, chapterFile)
+	if err != nil {
+		a.SingleCheckResult.Set(nil)
+		a.MultiCheckResult.Set(nil)
+		a.AIQuickOutput.Set("")
+		return
+	}
+	a.SingleCheckResult.Set(cached.SingleCheck)
+	a.MultiCheckResult.Set(cached.MultiCheck)
+	a.AIQuickOutput.Set(cached.AssistOutput)
+}
+
+func (a *App) persistChapterAICache() {
+	if a.AICache == nil || a.editorBook == "" || a.editorFile == "" {
+		return
+	}
+	assist := a.AIQuickOutput.Peek()
+	assistAt := ""
+	if strings.TrimSpace(assist) != "" {
+		assistAt = time.Now().Format("2006-01-02 15:04:05")
+	}
+	payload := store.ChapterAICache{
+		SingleCheck:  a.SingleCheckResult.Peek(),
+		MultiCheck:   a.MultiCheckResult.Peek(),
+		AssistOutput: assist,
+		AssistAt:     assistAt,
+	}
+	_ = a.AICache.Save(a.editorBook, a.editorFile, payload)
+}
+
+func (a *App) ClearCurrentCheckResult() {
+	if a.CheckScope.Peek() == model.RuleScopeCrossChapter {
+		a.MultiCheckResult.Set(nil)
+	} else {
+		a.SingleCheckResult.Set(nil)
+	}
+	a.persistChapterAICache()
+}
+
+func (a *App) ClearQuickAIOutput() {
+	a.AIQuickOutput.Set("")
+	a.persistChapterAICache()
+}
+
+func (a *App) OpenChapterFind() {
+	a.FindOpen.Set(true)
+	a.RefreshChapterFind(false)
+}
+
+func (a *App) CloseChapterFind() {
+	a.FindOpen.Set(false)
+	a.FindMatches.Set(nil)
+	a.FindCurrent.Set(0)
+	a.FindHighlightVer.Update(func(v int) int { return v + 1 })
+}
+
+func (a *App) RefreshChapterFind(jumpToMatch bool) {
+	if !a.FindOpen.Peek() {
+		a.FindMatches.Set(nil)
+		a.FindCurrent.Set(0)
+		a.FindHighlightVer.Update(func(v int) int { return v + 1 })
+		return
+	}
+	matches := a.Bridge.FindAll(a.FindQuery.Peek())
+	a.FindMatches.Set(matches)
+	cur := a.FindCurrent.Peek()
+	if len(matches) == 0 {
+		cur = 0
+	} else if cur < 0 || cur >= len(matches) {
+		cur = 0
+	}
+	a.FindCurrent.Set(cur)
+	if jumpToMatch && len(matches) > 0 {
+		a.Bridge.SelectRange(matches[cur].Start, matches[cur].End)
+	}
+	a.FindHighlightVer.Update(func(v int) int { return v + 1 })
+}
+
+func (a *App) FindNextMatch() {
+	matches := a.FindMatches.Peek()
+	if len(matches) == 0 {
+		a.RefreshChapterFind(true)
+		return
+	}
+	next := (a.FindCurrent.Peek() + 1) % len(matches)
+	a.FindCurrent.Set(next)
+	a.Bridge.SelectRange(matches[next].Start, matches[next].End)
+	a.FindHighlightVer.Update(func(v int) int { return v + 1 })
+}
+
+func (a *App) FindPrevMatch() {
+	matches := a.FindMatches.Peek()
+	if len(matches) == 0 {
+		a.RefreshChapterFind(true)
+		return
+	}
+	prev := a.FindCurrent.Peek() - 1
+	if prev < 0 {
+		prev = len(matches) - 1
+	}
+	a.FindCurrent.Set(prev)
+	a.Bridge.SelectRange(matches[prev].Start, matches[prev].End)
+	a.FindHighlightVer.Update(func(v int) int { return v + 1 })
+}
+
+func (a *App) ReplaceCurrentMatch() {
+	query := a.FindQuery.Peek()
+	if query == "" {
+		return
+	}
+	matches := a.Bridge.FindAll(query)
+	if len(matches) == 0 {
+		a.FindMatches.Set(nil)
+		a.FindCurrent.Set(0)
+		a.FindHighlightVer.Update(func(v int) int { return v + 1 })
+		a.toast("未找到匹配文本")
+		return
+	}
+	cur := a.FindCurrent.Peek()
+	if cur < 0 || cur >= len(matches) {
+		cur = 0
+	}
+	r := matches[cur]
+	if !a.Bridge.ReplaceRuneRange(r.Start, r.End, a.ReplaceText.Peek()) {
+		a.toast("替换失败")
+		return
+	}
+	a.Dirty.Set(true)
+	a.recomputeWordCount()
+	a.RefreshChapterFind(true)
+}
+
+func (a *App) ReplaceAllInChapter() {
+	query := a.FindQuery.Peek()
+	if query == "" {
+		return
+	}
+	count := a.Bridge.ReplaceAllMatches(query, a.ReplaceText.Peek())
+	if count == 0 {
+		a.toast("未找到可替换的匹配文本")
+		return
+	}
+	a.Dirty.Set(true)
+	a.recomputeWordCount()
+	a.RefreshChapterFind(false)
+	a.toast(fmt.Sprintf("已在本章替换 %d 处", count))
+}
+
+func (a *App) RunUnifiedCheck(selection string) {
 	book := a.currentBook()
 	ch := a.currentChapter()
 	if book == nil || ch == nil {
@@ -1434,45 +1575,47 @@ func (a *App) RunReviewCheck(kind ReviewKind, selection string) {
 	if strings.TrimSpace(target) == "" {
 		target = ch.Body
 	}
-	// The review session resolves its proposal against plain-text offsets, so a
-	// whole-chapter review must remember the plain text, not the Markdown.
-	sessionOriginal := target
-	if start == end {
-		sessionOriginal = a.Bridge.PlainText()
+
+	scope := a.CheckScope.Peek()
+	if scope != model.RuleScopeCrossChapter {
+		scope = model.RuleScopeChapter
 	}
-	bundle := ai.AssembleContextWithExtras(book, a.Chapters.Peek(), ch, a.Characters.Peek(), a.WorldEntries.Peek(), a.Foreshadows.Peek(), target, ai.ContextExtras{
-		Timeline: a.Timeline.Peek(),
-	})
+	extraInput := strings.TrimSpace(a.CheckExtraInput.Peek())
+	extras := ai.ContextExtras{
+		Timeline:       a.Timeline.Peek(),
+		Rules:          a.Rules.Peek(),
+		PrecedingCount: 3,
+	}
+	if scope == model.RuleScopeCrossChapter {
+		extras.PrecedingCount = a.parsedCheckRecentN()
+		extras.IncludeAllWorld = true
+	}
+
+	mentionInput := target
+	if extraInput != "" {
+		mentionInput += "\n" + extraInput
+	}
+	bundle := ai.AssembleContextWithExtras(book, a.Chapters.Peek(), ch, a.Characters.Peek(), a.WorldEntries.Peek(), a.Foreshadows.Peek(), mentionInput, extras)
 	prov := a.activeProvider()
 
-	title := reviewKindTitle(kind)
+	title := "单章检查"
+	rulePill := fmt.Sprintf("章内规则 %d 条", a.activeRulesCount(model.RuleScopeChapter))
+	if scope == model.RuleScopeCrossChapter {
+		title = "多章检查"
+		rulePill = fmt.Sprintf("跨章规则 %d 条", a.activeRulesCount(model.RuleScopeCrossChapter))
+	}
 	if start != end {
 		title += "（选区）"
 	} else {
 		title += "（全章）"
 	}
-	sess := editor.NewReviewSession(title, prov.Name(), bundle.Pills, start, end, sessionOriginal)
-	a.ReviewSession = sess
-	a.ReviewKind.Set(kind)
-	a.ReviewTitle.Set(sess.Title)
-	a.ReviewProvider.Set(prov.Name())
-	a.ReviewPills.Set(bundle.Pills)
-	a.ReviewConflicts.Set(nil)
-	a.ReviewSegments.Set(nil)
-	a.ReviewProposed.Set("")
-	call := a.startAICall()
-	a.ReviewBusy.Set(true)
-	a.ReviewOpen.Set(true)
+	pills := append([]string{rulePill}, bundle.Pills...)
 
-	var req ai.ChatRequest
-	switch kind {
-	case ReviewKindTaboo:
-		req = ai.BuildTabooCheckPrompt(bundle, ch, target, a.TabooRules.Peek())
-	case ReviewKindStyle:
-		req = ai.BuildStyleCheckPrompt(bundle, ch, target, a.StyleGuides.Peek())
-	default:
-		req = ai.BuildConflictCheckPrompt(bundle, ch, target)
-	}
+	call := a.startAICall()
+	a.CheckBusyScope.Set(scope)
+	a.ReviewBusy.Set(true)
+
+	req := ai.BuildUnifiedCheckPrompt(bundle, ch, target, scope, a.Rules.Peek(), extraInput)
 
 	go func() {
 		var buf strings.Builder
@@ -1481,45 +1624,48 @@ func (a *App) RunReviewCheck(kind ReviewKind, selection string) {
 		})
 		a.postAI(call, true, func() {
 			a.ReviewBusy.Set(false)
-			var baseConflicts []editor.ConflictItem
-			if kind == ReviewKindLogic {
-				baseConflicts = a.localRuleHints(book, ch, target)
+			a.CheckBusyScope.Set("")
+
+			var issues []store.CheckCacheIssue
+			for _, hint := range a.localRuleHints(book, ch, target) {
+				issues = append(issues, store.CheckCacheIssue{
+					Evidence: hint.Evidence,
+					Message:  hint.Message,
+				})
 			}
 			if err != nil {
-				baseConflicts = append(baseConflicts, editor.ConflictItem{
+				issues = append(issues, store.CheckCacheIssue{
 					Evidence: "提示",
 					Message:  "远端服务未就绪（" + err.Error() + "）",
 				})
-				sess.SetConflictsOnly(baseConflicts)
-				a.ReviewConflicts.Set(baseConflicts)
-				a.ReviewSegments.Set(nil)
-				a.ReviewProposed.Set("")
-				return
-			}
-			issues, proposed := ai.ParseReviewResponse(buf.String())
-			for _, iss := range issues {
-				baseConflicts = append(baseConflicts, editor.ConflictItem{
-					Evidence: iss.Evidence,
-					Message:  iss.Message,
-				})
-			}
-			if proposed == "" {
-				if len(baseConflicts) == 0 {
-					baseConflicts = append(baseConflicts, editor.ConflictItem{
-						Evidence: "体检结果",
-						Message:  "未发现明显问题。",
+			} else {
+				for _, iss := range ai.ParseCheckIssues(buf.String()) {
+					issues = append(issues, store.CheckCacheIssue{
+						Evidence: iss.Evidence,
+						Message:  iss.Message,
 					})
 				}
-				sess.SetConflictsOnly(baseConflicts)
-				a.ReviewConflicts.Set(sess.Conflicts)
-				a.ReviewSegments.Set(nil)
-				a.ReviewProposed.Set("")
-				return
 			}
-			sess.SetProposal(baseConflicts, proposed)
-			a.ReviewConflicts.Set(sess.Conflicts)
-			a.ReviewSegments.Set(sess.Segments)
-			a.ReviewProposed.Set(sess.ProposedText)
+			if len(issues) == 0 {
+				issues = append(issues, store.CheckCacheIssue{
+					Evidence: "检查结果",
+					Message:  "未发现明显问题。",
+				})
+			}
+
+			entry := &store.CheckCacheEntry{
+				Title:     title,
+				Provider:  prov.Name(),
+				UpdatedAt: time.Now().Format("2006-01-02 15:04:05"),
+				Pills:     pills,
+				Issues:    issues,
+			}
+			if scope == model.RuleScopeCrossChapter {
+				a.MultiCheckResult.Set(entry)
+			} else {
+				a.SingleCheckResult.Set(entry)
+			}
+			a.persistChapterAICache()
 		})
 	}()
 }
@@ -1554,55 +1700,6 @@ func (a *App) localRuleHints(book *model.Book, ch *model.Chapter, target string)
 		})
 	}
 	return items
-}
-
-func (a *App) AcceptReviewProposal() {
-	if a.ReviewSession == nil {
-		return
-	}
-	ch := a.currentChapter()
-	if ch == nil {
-		return
-	}
-	currentMarkdown := a.Bridge.Markdown()
-	currentPlain := a.Bridge.PlainText()
-	start, end, ok := a.ReviewSession.Resolve(currentPlain)
-	if !ok {
-		a.toast("正文在检查之后已被修改，无法定位原选区；请重新生成建议")
-		a.ReviewOpen.Set(false)
-		return
-	}
-	book := a.currentBook()
-	if book == nil || book.DirName != a.editorBook || ch.FileName != a.editorFile {
-		return
-	}
-	if _, _, err := a.Snaps.CreateIfChanged(book.DirName, ch.FileName, "智能润色采纳前备份", currentMarkdown); err != nil {
-		a.toast("采纳已中止：无法保存当前稿件的历史副本: " + err.Error())
-		return
-	}
-	if a.ReviewSession.Scope == editor.ReviewScopeDocument {
-		// A whole-chapter proposal is Markdown: parse it so formatting survives.
-		a.Bridge.LoadMarkdown(a.ReviewSession.ProposedText)
-		a.Bridge.MarkSaved()
-	} else if !a.Bridge.ReplaceRuneRange(start, end, plainProposal(a.ReviewSession.ProposedText)) {
-		a.toast("采纳失败：无法在正文中应用建议")
-		return
-	}
-	a.ReviewSession.State = editor.ReviewAccepted
-	a.Dirty.Set(true)
-	a.recomputeWordCount()
-	a.refreshSnapshotCount()
-	a.ReviewOpen.Set(false)
-	a.toast("已采纳优化，采纳前版本已存入历史副本")
-}
-
-// plainProposal flattens Markdown so a selection rewrite cannot insert literal
-// markers such as ** into the prose.
-func plainProposal(s string) string {
-	if !strings.ContainsAny(s, "*_#>`[]") {
-		return s
-	}
-	return richtext.ParseMarkdown(s).PlainText()
 }
 
 func (a *App) RunQuickAI() {
@@ -1643,6 +1740,7 @@ func (a *App) RunQuickAI() {
 			if err != nil {
 				a.AIQuickOutput.Set("已拼装上下文：\n" + strings.Join(bundle.Pills, " · ") + "\n\n调用未完成：" + err.Error())
 			}
+			a.persistChapterAICache()
 		})
 	}()
 }
@@ -1663,7 +1761,6 @@ func (a *App) GenerateChapterSummary() {
 	req := ai.BuildChapterSummaryPrompt(bundle, ch)
 
 	a.SummaryBusy.Set(true)
-	a.SummaryExpanded.Set(true)
 	a.SummaryEditing.Set(false)
 	a.SummaryStateChanges.Set(nil)
 	a.toast("正在生成本章摘要与状态变化...")
@@ -2103,7 +2200,7 @@ func (a *App) DeleteBookPermanently(dirName string) {
 	if a.Index != nil {
 		cleanupErr = a.Index.DeleteBook(dirName)
 	}
-	cleanupErr = errors.Join(cleanupErr, a.Snaps.DeleteBook(dirName))
+	cleanupErr = errors.Join(cleanupErr, a.Snaps.DeleteBook(dirName), a.AICache.DeleteBook(dirName))
 	a.afterBookRemoved(dirName)
 	a.DeleteBookOpen.Set(false)
 	if cleanupErr != nil {
@@ -2180,6 +2277,7 @@ func (a *App) OpenWorkspace(newDir string) error {
 	a.Cfg.WorkspaceDir = newDir
 	a.Repo, a.Index = repo, idx
 	a.Snaps.WorkspaceDir = newDir
+	a.AICache.WorkspaceDir = newDir
 	a.wsMu.Lock()
 	a.wsRoot = newDir
 	a.wsMu.Unlock()

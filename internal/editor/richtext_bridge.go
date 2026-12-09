@@ -62,6 +62,76 @@ func (b *Bridge) SelectedText() (text string, start int, end int) {
 	return slice.PlainText(), anchor, caret
 }
 
+// RuneRange represents a half-open [Start, End) rune offset interval in PlainText.
+type RuneRange struct {
+	Start int
+	End   int
+}
+
+// FindAll returns all non-overlapping rune intervals matching query in PlainText.
+func (b *Bridge) FindAll(query string) []RuneRange {
+	if query == "" {
+		return nil
+	}
+	textRunes := []rune(b.PlainText())
+	qRunes := []rune(query)
+	if len(qRunes) == 0 || len(textRunes) < len(qRunes) {
+		return nil
+	}
+	var out []RuneRange
+	for i := 0; i <= len(textRunes)-len(qRunes); {
+		matched := true
+		for j := 0; j < len(qRunes); j++ {
+			if textRunes[i+j] != qRunes[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			out = append(out, RuneRange{Start: i, End: i + len(qRunes)})
+			i += len(qRunes)
+		} else {
+			i++
+		}
+	}
+	return out
+}
+
+// SelectRange updates the editor selection to [start, end) in rune offsets.
+func (b *Bridge) SelectRange(start, end int) bool {
+	n := b.Doc.Text().Len()
+	if start < 0 || end < start || end > n {
+		return false
+	}
+	b.Doc.SetSelection(start, end)
+	return true
+}
+
+// ReplaceAllMatches replaces all non-overlapping occurrences of query with replacement
+// in a single reverse-order edit transaction so earlier offsets stay valid and Undo reverts all.
+func (b *Bridge) ReplaceAllMatches(query, replacement string) int {
+	matches := b.FindAll(query)
+	if len(matches) == 0 {
+		return 0
+	}
+	n := b.Doc.Text().Len()
+	count := 0
+	b.Doc.Edit(func(e *richtext.Edit) {
+		for i := len(matches) - 1; i >= 0; i-- {
+			r := matches[i]
+			if r.Start < 0 || r.End < r.Start || r.End > n {
+				continue
+			}
+			e.ReplaceString(r.Start, r.End, replacement, b.Doc.TypingAttributes())
+			count++
+		}
+	})
+	if count > 0 {
+		b.Dirty = b.MarkChanged()
+	}
+	return count
+}
+
 // ReplaceRuneRange replaces the document's runes [start,end) with text, keeping
 // the surrounding formatting intact and recording one undo step. The AI review
 // path uses it so accepting a proposal never has to guess Markdown offsets.

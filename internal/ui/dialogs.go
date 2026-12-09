@@ -15,8 +15,9 @@ import (
 func (a *App) dialogPanelStyle(width float32) s.Attr {
 	return s.Of(
 		s.Width(width),
-		s.MaxHeight(600),
-		s.Padding(18),
+		s.MaxWidth(s.Percent(92)),
+		s.MaxHeight(s.Percent(88)),
+		s.Padding(20),
 		s.Gap(12),
 		s.Radius(theme.RadiusPaper),
 		s.Background(a.colors.BgCard),
@@ -27,7 +28,7 @@ func (a *App) dialogPanelStyle(width float32) s.Attr {
 
 func (a *App) updateInstallDialog() {
 	m.Dialog(a.UpdateConfirmOpen, func(panel m.Element) {
-		panel.Style(a.dialogPanelStyle(480))
+		panel.Style(a.dialogPanelStyle(560))
 		m.Text(func() string {
 			if staged := a.ReadyUpdate.Get(); staged != nil {
 				return "GoWrite " + staged.Version + " 已下载"
@@ -46,16 +47,16 @@ func (a *App) updateInstallDialog() {
 
 func (a *App) searchDialog() {
 	m.Dialog(a.SearchOpen, func(panel m.Element) {
-		panel.Style(a.dialogPanelStyle(640))
+		panel.Style(a.dialogPanelStyle(780))
 		m.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 			m.Text("全局全文检索").Style(a.uiHeading(), s.Grow(1))
 			m.Button("关闭").OnClick(func() { a.SearchOpen.Set(false) })
 		})
 		m.TextInput(a.SearchQuery).Placeholder("输入中文关键词，如：断铁剑、食指、林渊...").AutoFocus().OnChange(func() {
 			a.RunSearch(a.SearchQuery.Peek())
-		}).Style(s.Width(s.Fill))
+		}).Style(s.Width(s.Fill), a.inputFontStyle())
 
-		m.ScrollView().Style(s.Grow(1), s.MaxHeight(380), s.Width(s.Fill)).Children(func() {
+		m.ScrollView().Style(s.Grow(1), s.MinHeight(340), s.MaxHeight(500), s.Width(s.Fill)).Children(func() {
 			m.Dynamic(func() {
 				res := a.SearchResults.Get()
 				if len(res) == 0 {
@@ -97,14 +98,14 @@ func (a *App) searchDialog() {
 
 func (a *App) historyDialog() {
 	m.Dialog(a.HistoryOpen, func(panel m.Element) {
-		panel.Style(a.dialogPanelStyle(780))
+		panel.Style(a.dialogPanelStyle(900))
 		m.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 			m.Text(fmt.Sprintf("章节历史副本（仅修改时生成，保留上限 %d 次）", a.Cfg.MaxSnapshots)).Style(a.uiHeading(), s.Grow(1))
 			m.Button("关闭").OnClick(func() { a.HistoryOpen.Set(false) })
 		})
 
-		m.Row().Style(s.Grow(1), s.MinHeight(320), s.Width(s.Fill), s.Gap(12)).Children(func() {
-			m.ScrollView().Style(s.Width(240), s.NoShrink(true), s.MaxHeight(360)).Children(func() {
+		m.Row().Style(s.Grow(1), s.MinHeight(420), s.Width(s.Fill), s.Gap(12)).Children(func() {
+			m.ScrollView().Style(s.Width(260), s.NoShrink(true), s.MaxHeight(520)).Children(func() {
 				m.Dynamic(func() {
 					list := a.HistoryList.Get()
 					if len(list) == 0 {
@@ -153,7 +154,7 @@ func (a *App) historyDialog() {
 						}
 						spans = append(spans, m.Span{Text: seg.Text, Style: st})
 					}
-					m.ScrollView().Style(s.Grow(1), s.MaxHeight(260), s.Width(s.Fill)).Children(func() {
+					m.ScrollView().Style(s.Grow(1), s.MaxHeight(460), s.Width(s.Fill)).Children(func() {
 						m.RichText(func() { m.Spans(spans) }).Style(a.contentFontStyle(), s.LineHeight(1.6)).Selectable()
 					})
 					m.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
@@ -167,7 +168,7 @@ func (a *App) historyDialog() {
 
 func (a *App) conflictDialog() {
 	m.Dialog(a.ConflictOpen, func(panel m.Element) {
-		panel.Style(a.dialogPanelStyle(660))
+		panel.Style(a.dialogPanelStyle(760))
 		m.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 			m.Text("云端同步冲突副本处理").Style(s.FontWeight(s.Bold), s.FontSize(15), s.Grow(1))
 			m.Button("关闭").OnClick(func() { a.ConflictOpen.Set(false) })
@@ -199,7 +200,7 @@ func (a *App) conflictDialog() {
 
 func (a *App) moveChapterDialog() {
 	m.Dialog(a.MoveDialogOpen, func(panel m.Element) {
-		panel.Style(a.dialogPanelStyle(440))
+		panel.Style(a.dialogPanelStyle(540))
 		m.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 			m.Text(func() string {
 				dir := "前"
@@ -225,7 +226,7 @@ func (a *App) moveChapterDialog() {
 
 		m.TextInput(a.MoveTargetPos).Placeholder("请输入章节序号数字，例如 2").OnSubmit(func() {
 			a.ConfirmMoveChapter()
-		}).AutoFocus().Style(s.Width(s.Fill))
+		}).AutoFocus().Style(s.Width(s.Fill), a.inputFontStyle())
 
 		m.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
 			m.Button("取消").OnClick(func() { a.MoveDialogOpen.Set(false) })
@@ -236,7 +237,7 @@ func (a *App) moveChapterDialog() {
 
 func (a *App) newBookDialog() {
 	m.Dialog(a.NewBookOpen, func(panel m.Element) {
-		panel.Style(a.dialogPanelStyle(500))
+		panel.Style(a.dialogPanelStyle(660))
 		m.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 			m.Text("新建小说").Style(s.FontWeight(s.Bold), s.FontSize(15), s.Grow(1))
 			m.Button("取消").OnClick(func() { a.NewBookOpen.Set(false) })
@@ -245,11 +246,11 @@ func (a *App) newBookDialog() {
 			m.Text("小说名称").Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
 			m.TextInput(a.NewBookTitle).Placeholder("输入小说名称（如：沧澜剑录）").OnSubmit(func() {
 				a.CreateNewBook()
-			}).AutoFocus().Style(s.Width(s.Fill))
+			}).AutoFocus().Style(s.Width(s.Fill), a.inputFontStyle())
 			m.Text("作品简介").Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
-			m.TextInput(a.NewBookDesc).Placeholder("作品简介或核心梗概（可选）").Style(s.Width(s.Fill))
+			m.TextInput(a.NewBookDesc).Placeholder("作品简介或核心梗概（可选）").Style(s.Width(s.Fill), a.inputFontStyle())
 			m.Text("日更目标（字）").Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
-			m.TextInput(a.NewBookGoal).Placeholder("4000").Style(s.Width(140))
+			m.TextInput(a.NewBookGoal).Placeholder("4000").Style(s.Width(160), a.inputFontStyle())
 		})
 		m.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
 			m.Button("取消").OnClick(func() { a.NewBookOpen.Set(false) })
@@ -260,18 +261,18 @@ func (a *App) newBookDialog() {
 
 func (a *App) editBookDialog() {
 	m.Dialog(a.EditBookOpen, func(panel m.Element) {
-		panel.Style(a.dialogPanelStyle(500))
+		panel.Style(a.dialogPanelStyle(660))
 		m.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 			m.Text("编辑小说信息").Style(s.FontWeight(s.Bold), s.FontSize(15), s.Grow(1))
 			m.Button("取消").OnClick(func() { a.EditBookOpen.Set(false) })
 		})
 		m.Column().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
 			m.Text("小说名称").Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
-			m.TextInput(a.EditBookTitle).Style(s.Width(s.Fill))
+			m.TextInput(a.EditBookTitle).Style(s.Width(s.Fill), a.inputFontStyle())
 			m.Text("作品简介").Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
-			m.TextInput(a.EditBookDesc).Style(s.Width(s.Fill))
+			m.TextInput(a.EditBookDesc).Style(s.Width(s.Fill), a.inputFontStyle())
 			m.Text("日更目标（字）").Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
-			m.TextInput(a.EditBookGoal).Style(s.Width(140))
+			m.TextInput(a.EditBookGoal).Style(s.Width(160), a.inputFontStyle())
 		})
 		m.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
 			m.Button("取消").OnClick(func() { a.EditBookOpen.Set(false) })
@@ -282,7 +283,7 @@ func (a *App) editBookDialog() {
 
 func (a *App) deleteBookDialog() {
 	m.Dialog(a.DeleteBookOpen, func(panel m.Element) {
-		panel.Style(a.dialogPanelStyle(520))
+		panel.Style(a.dialogPanelStyle(600))
 		m.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 			m.Text("删除小说").Style(s.FontWeight(s.Bold), s.FontSize(15), s.TextColor(a.colors.AccentWarning), s.Grow(1))
 			m.Button("取消").OnClick(func() { a.DeleteBookOpen.Set(false) })
@@ -311,7 +312,7 @@ func (a *App) deleteBookDialog() {
 // unsavedChangesDialog lets users resolve unsaved edits before leaving.
 func (a *App) unsavedChangesDialog() {
 	m.Dialog(a.UnsavedOpen, func(panel m.Element) {
-		panel.Style(a.dialogPanelStyle(480))
+		panel.Style(a.dialogPanelStyle(560))
 		m.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 			m.Text("有未保存的修改").Style(s.FontWeight(s.Bold), s.FontSize(15), s.Grow(1))
 			m.Button("取消").OnClick(func() { a.ResolveUnsaved("cancel") })
@@ -333,7 +334,7 @@ func (a *App) unsavedChangesDialog() {
 
 func (a *App) exportDialog() {
 	m.Dialog(a.ExportOpen, func(panel m.Element) {
-		panel.Style(a.dialogPanelStyle(660))
+		panel.Style(a.dialogPanelStyle(840))
 		m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 			m.Text("整书导出").Style(s.FontWeight(s.Bold), s.FontSize(15), s.Grow(1))
 			m.Button("纯文本").OnClick(func() { a.OpenExport(store.ExportPlainText) })
@@ -341,7 +342,7 @@ func (a *App) exportDialog() {
 			m.Button("标准网文排版").OnClick(func() { a.OpenExport(store.ExportWebNovel) })
 			m.Button("关闭").OnClick(func() { a.ExportOpen.Set(false) })
 		})
-		m.ScrollView().Style(s.Grow(1), s.MaxHeight(360), s.Width(s.Fill), s.Padding(10), s.Background(a.colors.BgBase), s.Radius(6)).Children(func() {
+		m.ScrollView().Style(s.Grow(1), s.MinHeight(360), s.MaxHeight(520), s.Width(s.Fill), s.Padding(10), s.Background(a.colors.BgBase), s.Radius(6)).Children(func() {
 			m.Text(a.ExportPreview).Style(a.contentFontStyle(), s.LineHeight(1.65)).Selectable()
 		})
 		m.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {

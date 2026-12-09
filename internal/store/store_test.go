@@ -470,7 +470,7 @@ func TestWikiDeleteAndStyleTabooTemplates(t *testing.T) {
 		t.Fatal("expected traversal filename rejected")
 	}
 
-	// StyleGuide & TabooRule persistence
+	// Unified Rule persistence & legacy migration from StyleGuide + TabooRule
 	styles := []model.StyleGuide{{ID: "s1", Title: "快节奏开篇", Category: "节奏", Enabled: true, Content: "前三段入冲突"}}
 	if err := repo.SaveStyleGuides(bookDir, styles); err != nil {
 		t.Fatal(err)
@@ -480,38 +480,114 @@ func TestWikiDeleteAndStyleTabooTemplates(t *testing.T) {
 		t.Fatalf("LoadStyleGuides mismatch: %+v err=%v", loadedStyles, err)
 	}
 
-	taboos := []model.TabooRule{{ID: "t1", Title: "禁止降智", Category: "人设", Severity: "high", Enabled: true, Description: "不放虎归山"}}
+	taboos := []model.TabooRule{
+		{ID: "t1", Title: "禁止降智", Category: "人设", Severity: "high", Enabled: true, Description: "不放虎归山"},
+		{ID: "t2", Title: "战力跨章崩坏", Category: "逻辑", Severity: "high", Enabled: true, Description: "跨章战力不得前后矛盾"},
+	}
 	if err := repo.SaveTabooRules(bookDir, taboos); err != nil {
 		t.Fatal(err)
 	}
 	loadedTaboos, err := repo.LoadTabooRules(bookDir)
-	if err != nil || len(loadedTaboos) != 1 || loadedTaboos[0].Severity != "high" {
+	if err != nil || len(loadedTaboos) != 2 || loadedTaboos[0].Severity != "high" {
 		t.Fatalf("LoadTabooRules mismatch: %+v err=%v", loadedTaboos, err)
 	}
 
-	// Global templates: builtins when missing, merge dedupe, save & reload
-	tplDir := filepath.Join(t.TempDir(), "templates")
-	builtins, err := LoadGlobalStyleTemplates(tplDir)
-	if err != nil || len(builtins) == 0 {
-		t.Fatalf("expected builtin style templates, got %+v err=%v", builtins, err)
+	// LoadRules falls back to migrating legacy style_guide.yaml + taboos.yaml when rules.yaml is absent
+	migratedRules, err := repo.LoadRules(bookDir)
+	if err != nil || len(migratedRules) != 3 {
+		t.Fatalf("expected 3 migrated rules, got %+v err=%v", migratedRules, err)
 	}
-	merged, added := MergeStyleGuides(builtins, append(styles, builtins[0]), func() string { return "new_id" })
-	if added != 1 || len(merged) != len(builtins)+1 {
-		t.Fatalf("expected 1 deduplicated style merged, added=%d len=%d", added, len(merged))
-	}
-	if err := SaveGlobalStyleTemplates(tplDir, merged); err != nil {
-		t.Fatal(err)
-	}
-	reloadedTpls, err := LoadGlobalStyleTemplates(tplDir)
-	if err != nil || len(reloadedTpls) != len(merged) {
-		t.Fatalf("reloaded global style templates mismatch: %d vs %d err=%v", len(reloadedTpls), len(merged), err)
+	if migratedRules[0].EffectiveScope() != model.RuleScopeChapter || migratedRules[2].EffectiveScope() != model.RuleScopeCrossChapter {
+		t.Fatalf("unexpected migrated scopes: %+v", migratedRules)
 	}
 
-	tabooBuiltins, err := LoadGlobalTabooTemplates(tplDir)
-	if err != nil || len(tabooBuiltins) == 0 {
-		t.Fatalf("expected builtin taboo templates, got %+v err=%v", tabooBuiltins, err)
-	}
-	if err := SaveGlobalTabooTemplates(tplDir, tabooBuiltins); err != nil {
+	// Direct SaveRules & LoadRules
+	if err := repo.SaveRules(bookDir, migratedRules); err != nil {
 		t.Fatal(err)
+	}
+	reloadedRules, err := repo.LoadRules(bookDir)
+	if err != nil || len(reloadedRules) != 3 {
+		t.Fatalf("LoadRules mismatch: %+v err=%v", reloadedRules, err)
+	}
+
+	// Global unified rule templates: builtins when missing, merge dedupe, save & reload, plus legacy migration
+	tplDir := filepath.Join(t.TempDir(), "templates")
+	builtins, err := LoadGlobalRuleTemplates(tplDir)
+	if err != nil || len(builtins) == 0 {
+		t.Fatalf("expected builtin rule templates, got %+v err=%v", builtins, err)
+	}
+	merged, added := MergeRules(builtins, append(reloadedRules, builtins[0]), func() string { return "new_id" })
+	if added != 3 || len(merged) != len(builtins)+3 {
+		t.Fatalf("expected 3 deduplicated rules merged, added=%d len=%d", added, len(merged))
+	}
+	if err := SaveGlobalRuleTemplates(tplDir, merged); err != nil {
+		t.Fatal(err)
+	}
+	reloadedTpls, err := LoadGlobalRuleTemplates(tplDir)
+	if err != nil || len(reloadedTpls) != len(merged) {
+		t.Fatalf("reloaded global rule templates mismatch: %d vs %d err=%v", len(reloadedTpls), len(merged), err)
+	}
+
+	legacyTplDir := filepath.Join(t.TempDir(), "legacy-templates")
+	if err := SaveGlobalStyleTemplates(legacyTplDir, styles); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveGlobalTabooTemplates(legacyTplDir, taboos); err != nil {
+		t.Fatal(err)
+	}
+	migratedGlobal, err := LoadGlobalRuleTemplates(legacyTplDir)
+	if err != nil || len(migratedGlobal) != 3 {
+		t.Fatalf("expected migrated global rule templates, got %+v err=%v", migratedGlobal, err)
+	}
+}
+
+func TestAICacheStorePersistenceAndCleanup(t *testing.T) {
+	ws := t.TempDir()
+	cache := NewAICacheStore(ws)
+
+	// Missing cache returns empty struct without error
+	empty, err := cache.Load("book_a", "001_ch.md")
+	if err != nil || empty.SingleCheck != nil || empty.MultiCheck != nil || empty.AssistOutput != "" {
+		t.Fatalf("expected empty cache, got %+v err=%v", empty, err)
+	}
+
+	payload := ChapterAICache{
+		SingleCheck: &CheckCacheEntry{
+			Title:     "单章检查（全章）",
+			Provider:  "DeepSeek",
+			UpdatedAt: "2026-12-09 17:40:00",
+			Pills:     []string{"章内规则 2 条"},
+			Issues:    []CheckCacheIssue{{Evidence: "开篇节奏｜通过", Message: "前三段已切入冲突。"}},
+		},
+		MultiCheck: &CheckCacheEntry{
+			Title:     "多章检查（全章）",
+			Provider:  "DeepSeek",
+			UpdatedAt: "2026-12-09 17:41:00",
+			Pills:     []string{"跨章规则 1 条", "前5章摘要"},
+			Issues:    []CheckCacheIssue{{Evidence: "战力体系｜需修改", Message: "跨阶击杀缺少代价铺垫。"}},
+		},
+		AssistOutput: "建议在此处补充断铁剑的寒意细节。",
+		AssistAt:     "2026-12-09 17:42:00",
+	}
+	if err := cache.Save("book_a", "001_ch.md", payload); err != nil {
+		t.Fatalf("Save AI cache failed: %v", err)
+	}
+
+	loaded, err := cache.Load("book_a", "001_ch.md")
+	if err != nil {
+		t.Fatalf("Load AI cache failed: %v", err)
+	}
+	if loaded.SingleCheck == nil || loaded.MultiCheck == nil ||
+		len(loaded.SingleCheck.Issues) != 1 || len(loaded.MultiCheck.Issues) != 1 ||
+		loaded.AssistOutput != payload.AssistOutput {
+		t.Fatalf("AI cache round-trip mismatch: %+v", loaded)
+	}
+
+	if err := cache.DeleteBook("book_a"); err != nil {
+		t.Fatalf("DeleteBook AI cache failed: %v", err)
+	}
+	afterDel, err := cache.Load("book_a", "001_ch.md")
+	if err != nil || afterDel.SingleCheck != nil || afterDel.AssistOutput != "" {
+		t.Fatalf("expected cleared AI cache after DeleteBook, got %+v err=%v", afterDel, err)
 	}
 }

@@ -27,6 +27,79 @@ type ChapterSummaryResult struct {
 	StateChanges []SuggestedStateChange
 }
 
+// BuildUnifiedCheckPrompt builds a unified inspection prompt covering chapter-internal or
+// cross-chapter rules alongside character state_log, foreshadowing, and optional extra guidance.
+func BuildUnifiedCheckPrompt(bundle ContextBundle, ch *model.Chapter, selection string, scope model.RuleScope, rules []model.Rule, extraInstruction string) ChatRequest {
+	target := selection
+	textScope := "选中段落"
+	if strings.TrimSpace(target) == "" {
+		target = ch.Body
+		textScope = "全章正文"
+	}
+	if scope != model.RuleScopeCrossChapter {
+		scope = model.RuleScopeChapter
+	}
+
+	var rulesBuf strings.Builder
+	activeCount := 0
+	for _, r := range rules {
+		if !r.Enabled || r.EffectiveScope() != scope {
+			continue
+		}
+		activeCount++
+		sev := "提醒"
+		if r.Severity == "high" {
+			sev = "高危"
+		}
+		cat := r.Category
+		if cat == "" {
+			cat = "通用规则"
+		}
+		fmt.Fprintf(&rulesBuf, "- [%s|%s] %s: %s\n", sev, cat, r.Title, r.Description)
+	}
+
+	var sys string
+	var rulesHeading string
+	if scope == model.RuleScopeCrossChapter {
+		rulesHeading = "## 需遵守的跨章规则"
+		if activeCount == 0 {
+			rulesBuf.WriteString("- 当前未配置启用中的跨章规则，请重点检查战力体系前后一致、角色状态/伤势/器物连贯性、伏笔呼应与时间线逻辑。\n")
+		}
+		sys = `你是严谨的中文长篇小说主编，正在进行「多章连贯性与跨章规则检查」。
+请结合前文多章摘要、涉及角色 state_log、未回收伏笔、时间线、世界观设定以及作者设置的逐条跨章规则，逐项核查当前章节。
+请勿输出整章改写或全文重写，仅针对每条规则及内置跨章逻辑/伏笔/时间线检查项给出结果与可执行修改建议。
+请严格按以下 Markdown 格式输出：
+### 检查结果
+- 【规则名称或检查项｜通过/需修改】具体定位、原因分析与修改建议`
+	} else {
+		rulesHeading = "## 需遵守的章内规则"
+		if activeCount == 0 {
+			rulesBuf.WriteString("- 当前未配置启用中的章内规则，请重点检查本章设定/角色状态一致性、节奏张力、画面感以及是否出现降智/灌水雷点。\n")
+		}
+		sys = `你是资深中文长篇小说主编，正在进行「单章规则与逻辑检查」。
+请结合本章关联角色 state_log、未回收伏笔以及作者设置的逐条章内规则，逐项核查待检正文。
+请勿输出整章改写或全文重写，仅针对每条规则及内置设定/状态检查项给出结果与可执行修改建议。
+请严格按以下 Markdown 格式输出：
+### 检查结果
+- 【规则名称或检查项｜通过/需修改】具体定位、原因分析与修改建议`
+	}
+
+	extraSec := ""
+	if trimmedExtra := strings.TrimSpace(extraInstruction); trimmedExtra != "" {
+		extraSec = fmt.Sprintf("\n## 作者额外检查要求\n%s\n", trimmedExtra)
+	}
+
+	user := fmt.Sprintf(
+		"%s\n%s\n\n%s%s\n## 当前章节\n- ID: %s\n- 标题: %s\n- 时间锚点: %s\n\n## 待检查%s\n%s",
+		rulesHeading, rulesBuf.String(), bundle.PromptText, extraSec, ch.ID, ch.Title, ch.TimelineAnchor, textScope, target,
+	)
+	return ChatRequest{
+		SystemPrompt: sys,
+		Messages:     []ChatMessage{{Role: "user", Content: user}},
+		Temperature:  0.25,
+	}
+}
+
 // BuildTabooCheckPrompt builds the prompt for taboo / poison-point inspection.
 func BuildTabooCheckPrompt(bundle ContextBundle, ch *model.Chapter, selection string, taboos []model.TabooRule) ChatRequest {
 	target := selection
@@ -105,6 +178,67 @@ func BuildStyleCheckPrompt(bundle ContextBundle, ch *model.Chapter, selection st
 		Messages:     []ChatMessage{{Role: "user", Content: user}},
 		Temperature:  0.35,
 	}
+}
+
+// ParseCheckIssues parses per-rule inspection results and suggestions without full-chapter rewrites.
+func ParseCheckIssues(raw string) []ReviewIssue {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	section := trimmed
+	if sec, ok := extractSection(trimmed, "### 检查结果", "### 优化改写"); ok {
+		section = sec
+	} else if sec, ok := extractSection(trimmed, "### 问题清单", "### 优化改写"); ok {
+		section = sec
+	}
+
+	var issues []ReviewIssue
+	for _, line := range strings.Split(section, "\n") {
+		l := strings.TrimSpace(line)
+		l = stripListMarker(l)
+		if l == "" || strings.HasPrefix(l, "###") {
+			continue
+		}
+		ev := "检查项"
+		msg := l
+		if strings.HasPrefix(l, "【") {
+			if end := strings.Index(l, "】"); end > len("【") {
+				ev = strings.TrimSpace(l[len("【"):end])
+				msg = strings.TrimSpace(l[end+len("】"):])
+				msg = strings.TrimLeft(msg, "：: ")
+			}
+		} else if colon := strings.IndexAny(l, "：:"); colon > 0 && colon < 48 {
+			ev = strings.TrimSpace(l[:colon])
+			msg = strings.TrimSpace(l[colon+1:])
+		}
+		if msg == "" {
+			msg = l
+		}
+		issues = append(issues, ReviewIssue{Evidence: ev, Message: msg})
+	}
+	if len(issues) == 0 {
+		issues = append(issues, ReviewIssue{Evidence: "检查结果", Message: trimmed})
+	}
+	return issues
+}
+
+func stripListMarker(line string) string {
+	l := strings.TrimLeft(line, "-*• ")
+	l = strings.TrimSpace(l)
+	i := 0
+	for i < len(l) && l[i] >= '0' && l[i] <= '9' {
+		i++
+	}
+	if i > 0 && i < len(l) {
+		rest := l[i:]
+		for _, sep := range []string{".", "、", ")", "）"} {
+			if strings.HasPrefix(rest, sep) {
+				return strings.TrimSpace(rest[len(sep):])
+			}
+		}
+	}
+	return l
 }
 
 // ParseReviewResponse splits a structured review reply into diagnostic issues and proposed prose.
@@ -327,6 +461,91 @@ func ParseGeneratedWorldEntry(raw string) (*model.WorldEntry, error) {
 		Category: strings.TrimSpace(dto.Category),
 		Content:  strings.TrimSpace(dto.Content),
 	}, nil
+}
+
+// BuildExtractRulesPrompt extracts unified rules (chapter or cross_chapter) from raw notes/articles/summaries.
+func BuildExtractRulesPrompt(book *model.Book, sourceText, sourceNote string) ChatRequest {
+	bookLine := ""
+	if book != nil {
+		bookLine = fmt.Sprintf("目标小说：《%s》（%s）\n", book.Title, book.Description)
+	}
+	sys := `你是资深网文创作方法论与审稿专家。用户会给你一段外部素材（例如编辑讲座总结、大神经验、读者吐槽、避坑清单或样章分析）。
+请从中提炼出 1~8 条可直接用于写作检查的可执行「创作规则」，并判断每条规则属于单章内检查（chapter）还是跨章节连贯性检查（cross_chapter）。
+请仅返回一个合法 JSON 数组（可用 ` + "```json" + ` 包裹），每项字段如下：
+[
+  {
+    "title": "规则标题（15字以内）",
+    "scope": "chapter 或 cross_chapter（章内节奏/文风/单章毒点选 chapter；涉及前后照应/战力/伏笔/时间线/人设前后一致选 cross_chapter）",
+    "category": "分类（如：叙事文风/节奏控制/人设毒点/跨章逻辑/伏笔连贯）",
+    "severity": "high 或 warn",
+    "description": "具体可执行的规范细则、避坑要求或检查标准"
+  }
+]`
+	user := fmt.Sprintf("%s素材来源备注：%s\n\n原始素材文本：\n%s", bookLine, strings.TrimSpace(sourceNote), strings.TrimSpace(sourceText))
+	return ChatRequest{
+		SystemPrompt: sys,
+		Messages:     []ChatMessage{{Role: "user", Content: user}},
+		Temperature:  0.3,
+	}
+}
+
+// ParseExtractedRules parses a JSON array of unified Rule items from AI output.
+func ParseExtractedRules(raw string) ([]model.Rule, error) {
+	jsonStr := extractJSONArray(raw)
+	if jsonStr == "" {
+		return nil, errors.New("未识别到规则 JSON 数组")
+	}
+	var items []struct {
+		Title       string `json:"title"`
+		Scope       string `json:"scope"`
+		Category    string `json:"category"`
+		Severity    string `json:"severity"`
+		Description string `json:"description"`
+		Content     string `json:"content"`
+	}
+	if err := json.Unmarshal([]byte(jsonStr), &items); err != nil {
+		return nil, fmt.Errorf("解析提炼规则失败: %w", err)
+	}
+	out := make([]model.Rule, 0, len(items))
+	for _, it := range items {
+		t := strings.TrimSpace(it.Title)
+		d := strings.TrimSpace(it.Description)
+		if d == "" {
+			d = strings.TrimSpace(it.Content)
+		}
+		if t == "" || d == "" {
+			continue
+		}
+		scope := model.RuleScopeChapter
+		if strings.EqualFold(strings.TrimSpace(it.Scope), string(model.RuleScopeCrossChapter)) ||
+			strings.Contains(it.Scope, "跨章") {
+			scope = model.RuleScopeCrossChapter
+		}
+		cat := strings.TrimSpace(it.Category)
+		if cat == "" {
+			if scope == model.RuleScopeCrossChapter {
+				cat = "跨章规则"
+			} else {
+				cat = "章内规则"
+			}
+		}
+		sev := strings.ToLower(strings.TrimSpace(it.Severity))
+		if sev != "high" {
+			sev = "warn"
+		}
+		out = append(out, model.Rule{
+			Title:       t,
+			Scope:       scope,
+			Category:    cat,
+			Severity:    sev,
+			Enabled:     true,
+			Description: d,
+		})
+	}
+	if len(out) == 0 {
+		return nil, errors.New("未提炼出有效的规则条目")
+	}
+	return out, nil
 }
 
 // BuildExtractStylePrompt extracts actionable style rules from raw notes/articles/video summaries.

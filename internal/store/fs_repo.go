@@ -774,6 +774,55 @@ func (r *FSRepo) SaveConflictRules(bookDir string, list []model.ConflictRule) er
 	return r.WriteFileAtomic(filepath.Join(r.BookDir(bookDir), "wiki", "conflict_rules.yaml"), data)
 }
 
+// LoadRules reads wiki/rules.yaml. When absent, it falls back to migrating
+// legacy wiki/style_guide.yaml and wiki/taboos.yaml into unified Rules.
+func (r *FSRepo) LoadRules(bookDir string) ([]model.Rule, error) {
+	path := filepath.Join(r.BookDir(bookDir), "wiki", "rules.yaml")
+	data, err := r.readFile(path)
+	if err == nil {
+		var list []model.Rule
+		if err := yaml.Unmarshal(data, &list); err != nil {
+			return nil, err
+		}
+		for i := range list {
+			list[i].Scope = list[i].EffectiveScope()
+			if list[i].Severity != "high" {
+				list[i].Severity = "warn"
+			}
+		}
+		return list, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	styles, err := r.LoadStyleGuides(bookDir)
+	if err != nil {
+		return nil, err
+	}
+	taboos, err := r.LoadTabooRules(bookDir)
+	if err != nil {
+		return nil, err
+	}
+	return ConvertLegacyGuidelines(styles, taboos), nil
+}
+
+// SaveRules writes wiki/rules.yaml atomically.
+func (r *FSRepo) SaveRules(bookDir string, list []model.Rule) error {
+	normalized := make([]model.Rule, len(list))
+	for i, item := range list {
+		item.Scope = item.EffectiveScope()
+		if item.Severity != "high" {
+			item.Severity = "warn"
+		}
+		normalized[i] = item
+	}
+	data, err := yaml.Marshal(normalized)
+	if err != nil {
+		return err
+	}
+	return r.WriteFileAtomic(filepath.Join(r.BookDir(bookDir), "wiki", "rules.yaml"), data)
+}
+
 // LoadStyleGuides reads wiki/style_guide.yaml.
 func (r *FSRepo) LoadStyleGuides(bookDir string) ([]model.StyleGuide, error) {
 	path := filepath.Join(r.BookDir(bookDir), "wiki", "style_guide.yaml")

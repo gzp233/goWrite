@@ -688,66 +688,133 @@ func TestMasterDetailCRUDTemplatesAndAllViewsHeadlessRender(t *testing.T) {
 	app.DeleteSelectedForeshadowing()
 
 	app.CreateTimelineEvent()
+	if !app.TimelineEditing.Peek() {
+		t.Fatal("expected TimelineEditing true right after CreateTimelineEvent")
+	}
 	app.TLFormAnchor.Set("测试纪年")
 	app.TLFormEvent.Set("测试大事件")
 	app.SaveSelectedTimelineEvent()
+	if app.TimelineEditing.Peek() {
+		t.Fatal("expected TimelineEditing false after SaveSelectedTimelineEvent")
+	}
 	app.DeleteSelectedTimelineEvent()
 
-	// 4. StyleGuide & TabooRule + Global Template + Cross-Book Copy
-	app.CreateStyleGuide()
-	app.StyleFormTitle.Set("短句节奏")
-	app.StyleFormContent.Set("打斗使用短句推进。")
-	app.SaveSelectedStyleGuide()
+	// 4. Unified Rules (chapter & cross-chapter, read-only by default) + Global Template + Cross-Book Copy
+	app.RuleScopeFilter.Set("章内规则")
+	app.CreateRule()
+	if !app.RuleEditing.Peek() {
+		t.Fatal("expected RuleEditing true right after CreateRule")
+	}
+	app.RuleFormTitle.Set("短句节奏")
+	app.RuleFormScope.Set("章内规则")
+	app.RuleFormDesc.Set("打斗使用短句推进。")
+	app.SaveSelectedRule()
+	if app.RuleEditing.Peek() {
+		t.Fatal("expected RuleEditing false after SaveSelectedRule")
+	}
 
-	app.CreateTabooRule()
-	app.TabooFormTitle.Set("禁止无故降智")
-	app.TabooFormDesc.Set("反派与主角均应智商在线。")
-	app.SaveSelectedTabooRule()
+	app.RuleScopeFilter.Set("跨章规则")
+	app.CreateRule()
+	app.RuleFormTitle.Set("战力体系不崩坏")
+	app.RuleFormScope.Set("跨章规则")
+	app.RuleFormSeverity.Set("高危")
+	app.RuleFormDesc.Set("不得无铺垫跨阶秒杀。")
+	app.SaveSelectedRule()
+	// Selecting an existing rule resets editing mode to read-only
+	if len(app.Rules.Peek()) > 0 {
+		app.RuleEditing.Set(true)
+		app.selectRuleByID(app.Rules.Peek()[0].ID)
+		if app.RuleEditing.Peek() {
+			t.Fatal("expected RuleEditing reset to false when selecting a rule")
+		}
+	}
 
 	// Save current book's rules to global templates and copy to a newly created book
-	app.OpenTemplateSyncDialog("style")
-	app.SaveCurrentToGlobalTemplates()
-	app.OpenTemplateSyncDialog("taboo")
+	app.OpenTemplateSyncDialog()
 	app.SaveCurrentToGlobalTemplates()
 	app.TemplateSyncOpen.Set(false)
 
 	app.NewBookTitle.Set("跨书模板测试")
 	app.CreateNewBook()
-	app.OpenTemplateSyncDialog("style")
+	app.OpenTemplateSyncDialog()
 	app.ImportSelectedTemplates(true)
-	if len(app.StyleGuides.Peek()) == 0 {
-		t.Fatal("expected style guides imported from global templates")
+	if len(app.Rules.Peek()) == 0 {
+		t.Fatal("expected rules imported from global templates")
 	}
 	// Cross-book copy from seeded book
 	titles := app.otherBookTitles()
 	if len(titles) == 0 {
 		t.Fatal("expected other book available for cross-book copy")
 	}
-	app.OpenTemplateSyncDialog("taboo")
-	app.loadBookTemplateChoices("taboo", titles[0])
+	app.loadBookTemplateChoices(titles[0])
 	app.ImportSelectedTemplates(false)
-	if len(app.TabooRules.Peek()) == 0 {
-		t.Fatal("expected taboo rules copied from other book")
-	}
 	app.TemplateSyncOpen.Set(false)
 
-	// 5. Headless render across ALL 10 views + review/mention/template states with zero signal-write warnings
+	// 5. Headless render across ALL views + inspector 3 tabs + review/mention/template states with zero signal-write warnings
 	var logBuf bytes.Buffer
 	origOut := log.Writer()
 	log.SetOutput(&logBuf)
 	defer log.SetOutput(origOut)
 
 	app.AIQuickOutput.Set("### 灵感建议\n- 可以让**林渊**在茶馆试探。\n\n> 注意食指状态。")
-	app.ReviewOpen.Set(true)
-	app.ReviewTitle.Set("文风规范体检（全章）")
-	app.ReviewConflicts.Set([]editor.ConflictItem{{Evidence: "节奏建议", Message: "可加强动作描写"}})
+	app.SingleCheckResult.Set(&store.CheckCacheEntry{
+		Title:     "单章检查（全章）",
+		Provider:  "DeepSeek",
+		UpdatedAt: "2026-12-09 17:40:00",
+		Pills:     []string{"章内规则 1 条"},
+		Issues: []store.CheckCacheIssue{
+			{Evidence: "短句节奏｜通过", Message: "动作场景已使用短句推进。"},
+		},
+	})
+	app.MultiCheckResult.Set(&store.CheckCacheEntry{
+		Title:     "多章检查（全章）",
+		Provider:  "DeepSeek",
+		UpdatedAt: "2026-12-09 17:41:00",
+		Pills:     []string{"跨章规则 1 条", "前5章摘要"},
+		Issues: []store.CheckCacheIssue{
+			{Evidence: "战力体系｜需修改", Message: "建议补充境界反噬代价。"},
+		},
+	})
+	app.persistChapterAICache()
+	// Reloading same chapter must restore cached single/multi check results and assist output
+	if cur := app.currentChapter(); cur != nil {
+		app.SingleCheckResult.Set(nil)
+		app.MultiCheckResult.Set(nil)
+		app.AIQuickOutput.Set("")
+		app.showChapter(cur)
+		if app.SingleCheckResult.Peek() == nil || app.MultiCheckResult.Peek() == nil || app.AIQuickOutput.Peek() == "" {
+			t.Fatalf("expected cached check results and AI assist output restored on chapter load")
+		}
+	}
+
 	app.MentionItems.Set([]MentionCandidate{{Kind: "character", KindLabel: "角色", Name: "林渊", Subtitle: "筑基"}})
 	app.MentionOpen.Set(true)
+
+	// In-chapter Find & Replace workflow
+	app.Bridge.LoadMarkdown("林渊看着断铁剑，林渊又擦了擦断铁剑。")
+	app.OpenChapterFind()
+	app.FindQuery.Set("断铁剑")
+	app.RefreshChapterFind(true)
+	if len(app.FindMatches.Peek()) != 2 {
+		t.Fatalf("expected 2 in-chapter matches, got %d", len(app.FindMatches.Peek()))
+	}
+	app.FindNextMatch()
+	app.ReplaceText.Set("玄铁剑")
+	app.ReplaceCurrentMatch()
+	if !strings.Contains(app.Bridge.PlainText(), "玄铁剑") {
+		t.Fatalf("expected single match replaced, got %q", app.Bridge.PlainText())
+	}
+	app.FindQuery.Set("林渊")
+	app.ReplaceText.Set("苏玄")
+	app.ReplaceAllInChapter()
+	if strings.Contains(app.Bridge.PlainText(), "林渊") || !strings.Contains(app.Bridge.PlainText(), "苏玄") {
+		t.Fatalf("expected ReplaceAllInChapter to update all matches, got %q", app.Bridge.PlainText())
+	}
 
 	allViews := []ViewKind{
 		ViewEditor, ViewBooks, ViewCharacters, ViewWorld,
 		ViewForeshadowing, ViewTimeline, ViewOutline,
-		ViewStyleGuide, ViewTaboos, ViewSettings,
+		ViewRules, ViewSettings,
 	}
 	for _, vk := range allViews {
 		app.ActiveView.Set(vk)
@@ -756,9 +823,28 @@ func TestMasterDetailCRUDTemplatesAndAllViewsHeadlessRender(t *testing.T) {
 			t.Fatalf("unexpected headless render for view %s: %+v", vk, img)
 		}
 	}
+	app.ActiveView.Set(ViewEditor)
+	for _, tab := range []int{0, 1, 2} {
+		app.InspectorTab.Set(tab)
+		if tab == 2 {
+			app.CheckScope.Set(model.RuleScopeCrossChapter)
+			app.CheckBusyScope.Set(model.RuleScopeCrossChapter)
+			app.ReviewBusy.Set(true)
+			if img := m.Render(app.View, 1280, 820, 1); img == nil {
+				t.Fatalf("expected check tab loading render")
+			}
+			app.ReviewBusy.Set(false)
+			app.CheckBusyScope.Set("")
+			app.CheckScope.Set(model.RuleScopeChapter)
+		}
+		if img := m.Render(app.View, 1280, 820, 1); img == nil {
+			t.Fatalf("expected inspector tab %d render", tab)
+		}
+	}
+
 	app.TemplateSyncOpen.Set(true)
-	if img := m.Render(app.View, 1280, 820, 1); img == nil {
-		t.Fatal("expected template sync dialog render")
+	if img := m.Render(app.View, 980, 720, 1); img == nil {
+		t.Fatal("expected template sync dialog render at 980x720")
 	}
 	app.TemplateSyncOpen.Set(false)
 
@@ -776,16 +862,16 @@ func TestSidebarFoldersCollapsedSummaryAndModalCRUD(t *testing.T) {
 			app.FolderWorldOpen.Peek(), app.FolderCharsOpen.Peek(), app.FolderFSOpen.Peek(), app.FolderChaptersOpen.Peek())
 	}
 
-	// 2. Summary defaults to collapsed; chapter switch keeps it collapsed
-	if app.SummaryExpanded.Peek() {
-		t.Fatal("expected chapter summary collapsed by default")
+	// 2. Inspector defaults to tab 0 (辅助), summary tab edits work cleanly
+	if app.InspectorTab.Peek() != 0 {
+		t.Fatalf("expected default inspector tab 0, got %d", app.InspectorTab.Peek())
 	}
-	app.SummaryExpanded.Set(true)
+	app.InspectorTab.Set(1)
 	if chs := app.Chapters.Peek(); len(chs) > 0 {
 		app.selectChapter(chs[0].ID, false)
 	}
-	if app.SummaryExpanded.Peek() {
-		t.Fatal("expected chapter summary reset to collapsed when switching chapters")
+	if app.SummaryEditing.Peek() {
+		t.Fatal("expected summary editing reset when switching chapters")
 	}
 
 	// 3. Character modal create & edit (including ultra-long name/realm/bio)
@@ -865,22 +951,22 @@ func TestSidebarFoldersCollapsedSummaryAndModalCRUD(t *testing.T) {
 		t.Fatal("expected characters view render")
 	}
 	app.CharDialogOpen.Set(true)
-	if img := m.Render(app.View, 1180, 760, 1); img == nil {
-		t.Fatal("expected character modal render")
+	if img := m.Render(app.View, 980, 720, 1); img == nil {
+		t.Fatal("expected character modal render at 980x720")
 	}
 	app.CharDialogOpen.Set(false)
 
 	app.ActiveView.Set(ViewWorld)
 	app.WorldDialogOpen.Set(true)
-	if img := m.Render(app.View, 1180, 760, 1); img == nil {
-		t.Fatal("expected world modal render")
+	if img := m.Render(app.View, 980, 720, 1); img == nil {
+		t.Fatal("expected world modal render at 980x720")
 	}
 	app.WorldDialogOpen.Set(false)
 
 	app.ActiveView.Set(ViewForeshadowing)
 	app.FSDialogOpen.Set(true)
-	if img := m.Render(app.View, 1180, 760, 1); img == nil {
-		t.Fatal("expected foreshadow modal render")
+	if img := m.Render(app.View, 980, 720, 1); img == nil {
+		t.Fatal("expected foreshadow modal render at 980x720")
 	}
 	app.FSDialogOpen.Set(false)
 
@@ -890,10 +976,10 @@ func TestSidebarFoldersCollapsedSummaryAndModalCRUD(t *testing.T) {
 	}
 
 	app.ActiveView.Set(ViewEditor)
-	app.SummaryExpanded.Set(true)
+	app.InspectorTab.Set(1)
 	app.SummaryEditing.Set(true)
 	if img := m.Render(app.View, 1180, 760, 1); img == nil {
-		t.Fatal("expected expanded/editing summary render")
+		t.Fatal("expected inspector summary editing render")
 	}
 
 	if strings.Contains(logBuf.String(), "writes a signal") {

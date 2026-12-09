@@ -32,6 +32,11 @@ func (a *App) View() {
 		a.RunSearch(a.SearchQuery.Peek())
 		a.SearchOpen.Set(true)
 	})
+	m.Shortcut(m.Cmd, m.KeyF, func() {
+		if a.ActiveView.Peek() == ViewEditor {
+			a.OpenChapterFind()
+		}
+	})
 	m.Shortcut(m.Cmd, m.KeyS, func() {
 		a.SaveCurrentChapter("快捷键保存")
 	})
@@ -84,10 +89,8 @@ func (a *App) View() {
 								a.timelineView()
 							case ViewOutline:
 								a.outlineView()
-							case ViewStyleGuide:
-								a.styleGuideView()
-							case ViewTaboos:
-								a.tabooRulesView()
+							case ViewRules:
+								a.rulesView()
 							case ViewSettings:
 								a.settingsView()
 							default:
@@ -178,8 +181,7 @@ func (a *App) activityRail() {
 		{"🕸", "伏笔追踪表", ViewForeshadowing},
 		{"⏳", "时间线视图", ViewTimeline},
 		{"🗂", "卷章大纲", ViewOutline},
-		{"🎨", "文风参考", ViewStyleGuide},
-		{"🚫", "雷点规避", ViewTaboos},
+		{"📋", "规则管理", ViewRules},
 	}
 
 	m.Column().Style(

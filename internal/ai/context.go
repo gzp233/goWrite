@@ -18,12 +18,15 @@ type ContextBundle struct {
 	MentionedTags []string
 }
 
-// ContextExtras carries optional non-core book artifacts (timeline, style guides, taboos)
-// that can be explicitly referenced with @mentions or injected into specialized checks.
+// ContextExtras carries optional non-core book artifacts (timeline, rules, style guides, taboos)
+// and context window options for single-chapter vs multi-chapter checks.
 type ContextExtras struct {
-	Timeline    []model.TimelineEvent
-	StyleGuides []model.StyleGuide
-	Taboos      []model.TabooRule
+	Timeline        []model.TimelineEvent
+	Rules           []model.Rule
+	StyleGuides     []model.StyleGuide
+	Taboos          []model.TabooRule
+	PrecedingCount  int  // <=0 defaults to 3; multi-chapter check passes N (default 5)
+	IncludeAllWorld bool // true in multi-chapter mode to include related characters, world entries, and timeline <= current chapter
 }
 
 // AssembleContext builds structured context for currentChapter:
@@ -63,18 +66,26 @@ func AssembleContextWithExtras(
 	}
 	orderMap := map[string]int{}
 	var prevIDs []string
+	prevCount := extras.PrecedingCount
+	if prevCount <= 0 {
+		prevCount = 3
+	}
 	if book != nil && current != nil {
 		orderMap = book.ChapterOrderMap()
-		prevIDs = book.PrecedingChapterIDs(current.ID, 3)
+		prevIDs = book.PrecedingChapterIDs(current.ID, prevCount)
 	}
 
-	// 1. Preceding 3 chapter summaries
+	// 1. Preceding N chapter summaries
 	if len(prevIDs) > 0 {
 		pills = append(pills, fmt.Sprintf("前%d章摘要", len(prevIDs)))
 		sb.WriteString("## 前文章节摘要\n")
 		for _, pid := range prevIDs {
 			if pc, ok := chapByID[pid]; ok {
-				fmt.Fprintf(&sb, "- [%s] %s: %s\n", pc.ID, pc.Title, pc.Summary)
+				summary := strings.TrimSpace(pc.Summary)
+				if summary == "" && strings.TrimSpace(pc.Body) != "" {
+					summary = "（暂无摘要，正文节选）" + singleLinePreview(pc.Body, 160)
+				}
+				fmt.Fprintf(&sb, "- [%s] %s: %s\n", pc.ID, pc.Title, summary)
 			}
 		}
 		sb.WriteByte('\n')
@@ -118,7 +129,7 @@ func AssembleContextWithExtras(
 		}
 	}
 
-	// 3. Characters (linked to current chapter OR explicitly @mentioned), time-filtered <= current.ID
+	// 3. Characters (linked to current chapter, explicitly @mentioned, or related in multi-chapter window), time-filtered <= current.ID
 	sb.WriteString("## 角色状态（严格按当前章及之前过滤）\n")
 	seenChar := make(map[string]bool)
 	if current != nil {
@@ -127,8 +138,28 @@ func AssembleContextWithExtras(
 		}
 	}
 	curID := ""
+	curOrd := 0
+	hasCurOrd := false
 	if current != nil {
 		curID = current.ID
+		curOrd, hasCurOrd = orderMap[curID]
+	}
+	if extras.IncludeAllWorld {
+		for _, pid := range prevIDs {
+			if pc, ok := chapByID[pid]; ok {
+				for _, chID := range pc.Characters {
+					seenChar[chID] = true
+				}
+			}
+		}
+		for _, tl := range extras.Timeline {
+			if !timelineUpToCurrent(orderMap, curOrd, hasCurOrd, curID, tl) {
+				continue
+			}
+			for _, chID := range tl.Characters {
+				seenChar[chID] = true
+			}
+		}
 	}
 	for _, c := range chars {
 		if !seenChar[c.ID] && !mentionedSet[c.ID] && !mentionedSet[c.Name] {
@@ -140,7 +171,7 @@ func AssembleContextWithExtras(
 		if len(c.Weapons) > 0 {
 			fmt.Fprintf(&sb, "- 随身器物: %s\n", strings.Join(c.Weapons, "、"))
 		}
-		if c.Bio != "" && mentionedSet[c.Name] {
+		if c.Bio != "" && (mentionedSet[c.Name] || extras.IncludeAllWorld) {
 			fmt.Fprintf(&sb, "- 角色小传: %s\n", c.Bio)
 		}
 		if len(states) > 0 {
@@ -170,11 +201,32 @@ func AssembleContextWithExtras(
 		sb.WriteByte('\n')
 	}
 
-	// 5. Explicit @mentioned world entries, chapters & timeline events
+	// 5. Explicit @mentioned world entries, chapters & timeline events (plus full multi-chapter world/timeline up to current chapter)
+	injectedWorld := make(map[string]bool)
 	for _, w := range worlds {
 		if mentionedSet[w.ID] || mentionedSet[w.Title] {
+			injectedWorld[w.ID] = true
 			pills = append(pills, "@"+w.Title)
 			fmt.Fprintf(&sb, "## 设定 [%s]\n%s\n\n", w.Title, w.Content)
+		}
+	}
+	if extras.IncludeAllWorld && len(worlds) > 0 {
+		var extraWorlds []*model.WorldEntry
+		for _, w := range worlds {
+			if !injectedWorld[w.ID] {
+				extraWorlds = append(extraWorlds, w)
+			}
+		}
+		if len(extraWorlds) > 0 {
+			pills = append(pills, fmt.Sprintf("世界观设定 %d 条", len(extraWorlds)))
+			sb.WriteString("## 世界观设定\n")
+			for i, w := range extraWorlds {
+				if i >= 20 {
+					break
+				}
+				fmt.Fprintf(&sb, "- [%s] %s: %s\n", w.Category, w.Title, singleLinePreview(w.Content, 240))
+			}
+			sb.WriteByte('\n')
 		}
 	}
 	for _, c := range chapters {
@@ -187,8 +239,10 @@ func AssembleContextWithExtras(
 			fmt.Fprintf(&sb, "## 引用章节 [%s] %s\n摘要: %s\n\n", c.ID, c.Title, c.Summary)
 		}
 	}
+	injectedTL := make(map[string]bool)
 	for _, tl := range extras.Timeline {
 		if mentionedSet[tl.ID] || mentionedSet[tl.Anchor] || mentionedSet[tl.Event] {
+			injectedTL[tl.ID] = true
 			label := tl.Anchor
 			if label == "" {
 				label = tl.Event
@@ -201,12 +255,45 @@ func AssembleContextWithExtras(
 			sb.WriteByte('\n')
 		}
 	}
+	if extras.IncludeAllWorld && len(extras.Timeline) > 0 {
+		var multiTL []model.TimelineEvent
+		for _, tl := range extras.Timeline {
+			if injectedTL[tl.ID] {
+				continue
+			}
+			if timelineUpToCurrent(orderMap, curOrd, hasCurOrd, curID, tl) {
+				multiTL = append(multiTL, tl)
+			}
+		}
+		if len(multiTL) > 0 {
+			pills = append(pills, fmt.Sprintf("时间线 %d 条", len(multiTL)))
+			sb.WriteString("## 截止本章时间线\n")
+			for _, tl := range multiTL {
+				fmt.Fprintf(&sb, "- [%s] %s（关联章节: %s）\n", tl.Anchor, tl.Event, tl.ChapterID)
+			}
+			sb.WriteByte('\n')
+		}
+	}
 
 	return ContextBundle{
 		Pills:         pills,
 		PromptText:    sb.String(),
 		MentionedTags: mentions,
 	}
+}
+
+func timelineUpToCurrent(orderMap map[string]int, curOrd int, hasCurOrd bool, curID string, tl model.TimelineEvent) bool {
+	if tl.ChapterID == "" || tl.ChapterID == curID {
+		return true
+	}
+	if !hasCurOrd {
+		return false
+	}
+	tlOrd, ok := orderMap[tl.ChapterID]
+	if !ok {
+		return true
+	}
+	return tlOrd <= curOrd
 }
 
 func containsMention(prompt, name string) bool {

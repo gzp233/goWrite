@@ -51,6 +51,12 @@ func (a *App) contentFontStyle() s.Attr {
 	return s.Of(s.Font(a.editorFontFamily), s.FontSize(a.FontSize.Get))
 }
 
+// inputFontStyle applies the UI (menu) font family at a fixed 16px size to all
+// non-prose TextInput and TextArea widgets (including their placeholder text).
+func (a *App) inputFontStyle() s.Attr {
+	return s.Of(s.Font(a.UIFontFamily.Get), s.FontSize(16))
+}
+
 // chapterListFontStyle applies the editor's font family at a fixed 16px size
 // to the sidebar chapter directory items.
 func (a *App) chapterListFontStyle() s.Attr {

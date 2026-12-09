@@ -84,3 +84,38 @@ func TestBridgeMarkdownRoundTripAndIndentTheme(t *testing.T) {
 		t.Fatalf("expected clean after MarkSaved")
 	}
 }
+
+func TestBridgeFindSelectAndReplaceAll(t *testing.T) {
+	b := NewBridge("林渊拔出断铁剑，林渊又看了看断铁剑。", true, 17)
+	matches := b.FindAll("断铁剑")
+	if len(matches) != 2 {
+		t.Fatalf("expected 2 matches for 断铁剑, got %+v", matches)
+	}
+	if !b.SelectRange(matches[0].Start, matches[0].End) {
+		t.Fatalf("expected SelectRange to succeed")
+	}
+	sel, st, en := b.SelectedText()
+	if sel != "断铁剑" || st != matches[0].Start || en != matches[0].End {
+		t.Fatalf("unexpected selection after SelectRange: %q (%d,%d)", sel, st, en)
+	}
+
+	// Single replacement
+	if !b.ReplaceRuneRange(matches[0].Start, matches[0].End, "玄铁剑") {
+		t.Fatalf("expected ReplaceRuneRange to succeed")
+	}
+	if got := b.PlainText(); got != "林渊拔出玄铁剑，林渊又看了看断铁剑。" {
+		t.Fatalf("unexpected text after single replace: %q", got)
+	}
+
+	// Replace all remaining occurrences of 林渊
+	count := b.ReplaceAllMatches("林渊", "陈长老")
+	if count != 2 {
+		t.Fatalf("expected 2 replacements, got %d", count)
+	}
+	if got := b.PlainText(); got != "陈长老拔出玄铁剑，陈长老又看了看断铁剑。" {
+		t.Fatalf("unexpected text after ReplaceAllMatches: %q", got)
+	}
+	if !b.Dirty {
+		t.Fatalf("expected bridge marked dirty after ReplaceAllMatches")
+	}
+}
