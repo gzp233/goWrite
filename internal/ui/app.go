@@ -42,7 +42,17 @@ const (
 	ViewForeshadowing ViewKind = "foreshadowing"
 	ViewTimeline      ViewKind = "timeline"
 	ViewOutline       ViewKind = "outline"
+	ViewStyleGuide    ViewKind = "style_guide"
+	ViewTaboos        ViewKind = "taboos"
 	ViewSettings      ViewKind = "settings"
+)
+
+type ReviewKind string
+
+const (
+	ReviewKindLogic ReviewKind = "logic"
+	ReviewKindTaboo ReviewKind = "taboo"
+	ReviewKindStyle ReviewKind = "style"
 )
 
 // App holds reactive state and services for the GoWrite native UI window.
@@ -67,6 +77,8 @@ type App struct {
 	WorldEntries    *m.Signal[[]*model.WorldEntry]
 	Foreshadows     *m.Signal[[]model.Foreshadowing]
 	Timeline        *m.Signal[[]model.TimelineEvent]
+	StyleGuides     *m.Signal[[]model.StyleGuide]
+	TabooRules      *m.Signal[[]model.TabooRule]
 	ActiveView      *m.Signal[ViewKind]
 
 	// Editor & Toolbar signals
@@ -85,23 +97,129 @@ type App struct {
 	UIFontSize          *m.Signal[float32]
 	ZenMode             *m.Signal[bool]
 	SidebarOpen         *m.Signal[bool]
+	SidebarWidth        *m.Signal[float32]
+	InspectorWidth      *m.Signal[float32]
+	DetailSplitWidth    *m.Signal[float32]
+	FolderWorldOpen     *m.Signal[bool]
+	FolderCharsOpen     *m.Signal[bool]
+	FolderFSOpen        *m.Signal[bool]
+	FolderChaptersOpen  *m.Signal[bool]
+	CollapsedVolumes    *m.Signal[map[string]bool]
 	IsDark              *m.Signal[bool]
 	SyncStatus          *m.Signal[string]
 	Conflicts           *m.Signal[[]syncpkg.ConflictCopy]
 
 	// AI Review & Assistant signals
-	AIProviderChoice *m.Signal[string] // DeepSeek | Agy CLI
-	AIQuickPrompt    *m.Signal[string]
-	AIQuickOutput    *m.Signal[string]
-	AIQuickBusy      *m.Signal[bool]
-	ReviewOpen       *m.Signal[bool]
-	ReviewTitle      *m.Signal[string]
-	ReviewProvider   *m.Signal[string]
-	ReviewPills      *m.Signal[[]string]
-	ReviewConflicts  *m.Signal[[]editor.ConflictItem]
-	ReviewSegments   *m.Signal[[]editor.DiffSegment]
-	ReviewProposed   *m.Signal[string]
-	ReviewBusy       *m.Signal[bool]
+	AIProviderChoice    *m.Signal[string] // DeepSeek | Agy CLI
+	AIQuickPrompt       *m.Signal[string]
+	AIQuickOutput       *m.Signal[string]
+	AIQuickBusy         *m.Signal[bool]
+	SummaryBusy         *m.Signal[bool]
+	SummaryExpanded     *m.Signal[bool]
+	SummaryEditing      *m.Signal[bool]
+	SummaryStateChanges *m.Signal[[]ai.SuggestedStateChange]
+	ReviewKind          *m.Signal[ReviewKind]
+	ReviewOpen          *m.Signal[bool]
+	ReviewTitle         *m.Signal[string]
+	ReviewProvider      *m.Signal[string]
+	ReviewPills         *m.Signal[[]string]
+	ReviewConflicts     *m.Signal[[]editor.ConflictItem]
+	ReviewSegments      *m.Signal[[]editor.DiffSegment]
+	ReviewProposed      *m.Signal[string]
+	ReviewBusy          *m.Signal[bool]
+
+	// @Mention autocomplete signals for AIQuickPrompt
+	MentionOpen       *m.Signal[bool]
+	MentionQuery      *m.Signal[string]
+	MentionAtRune     *m.Signal[int]
+	MentionCursorRune *m.Signal[int]
+	MentionSelected   *m.Signal[int]
+	MentionItems      *m.Signal[[]MentionCandidate]
+
+	// Master-Detail selection & editor form signals (Characters / World / Foreshadowing / Timeline / Style / Taboos)
+	SelectedCharID         *m.Signal[string]
+	CharDialogOpen         *m.Signal[bool]
+	CharDialogMode         *m.Signal[string] // "create" | "edit"
+	CharFormName           *m.Signal[string]
+	CharFormRealm          *m.Signal[string]
+	CharFormTags           *m.Signal[string]
+	CharFormWeapons        *m.Signal[string]
+	CharFormState          *m.Signal[string]
+	CharFormBio            *m.Signal[string]
+	CharFormLinkedChapter  *m.Signal[bool]
+	CharNewStateChapter    *m.Signal[string]
+	CharNewStateText       *m.Signal[string]
+	CharAIPanelOpen        *m.Signal[bool]
+	CharAIMode             *m.Signal[string] // "new" | "expand"
+	CharAIPrompt           *m.Signal[string]
+	CharAIBusy             *m.Signal[bool]
+	CharAIError            *m.Signal[string]
+	CharAIPreview          *m.Signal[*model.Character]
+
+	SelectedWorldID       *m.Signal[string]
+	WorldDialogOpen       *m.Signal[bool]
+	WorldDialogMode       *m.Signal[string] // "create" | "edit"
+	WorldFormTitle        *m.Signal[string]
+	WorldFormCategory     *m.Signal[string]
+	WorldFormContent      *m.Signal[string]
+	WorldAIPanelOpen      *m.Signal[bool]
+	WorldAIMode           *m.Signal[string] // "new" | "expand"
+	WorldAIPrompt         *m.Signal[string]
+	WorldAIBusy           *m.Signal[bool]
+	WorldAIError          *m.Signal[string]
+	WorldAIPreview        *m.Signal[*model.WorldEntry]
+
+	SelectedForeshadowID  *m.Signal[string]
+	FSDialogOpen          *m.Signal[bool]
+	FSDialogMode          *m.Signal[string] // "create" | "edit"
+	FSFormTitle           *m.Signal[string]
+	FSFormStatus          *m.Signal[string]
+	FSFormPlantedChapter  *m.Signal[string]
+	FSFormRelatedIDs      *m.Signal[[]string]
+	FSFormRule            *m.Signal[string]
+
+	SelectedTimelineID    *m.Signal[string]
+	TLFormAnchor          *m.Signal[string]
+	TLFormEvent           *m.Signal[string]
+	TLFormChapter         *m.Signal[string]
+	TLFormCharIDs         *m.Signal[[]string]
+
+	SelectedStyleID       *m.Signal[string]
+	StyleFormTitle        *m.Signal[string]
+	StyleFormCategory     *m.Signal[string]
+	StyleFormEnabled      *m.Signal[bool]
+	StyleFormSource       *m.Signal[string]
+	StyleFormContent      *m.Signal[string]
+	StyleExtractOpen      *m.Signal[bool]
+	StyleExtractSource    *m.Signal[string]
+	StyleExtractNote      *m.Signal[string]
+	StyleExtractBusy      *m.Signal[bool]
+	StyleExtractError     *m.Signal[string]
+	StyleExtractPreview   *m.Signal[[]ExtractedStyleItem]
+
+	SelectedTabooID       *m.Signal[string]
+	TabooFormTitle        *m.Signal[string]
+	TabooFormCategory     *m.Signal[string]
+	TabooFormSeverity     *m.Signal[string]
+	TabooFormEnabled      *m.Signal[bool]
+	TabooFormSource       *m.Signal[string]
+	TabooFormDesc         *m.Signal[string]
+	TabooExtractOpen      *m.Signal[bool]
+	TabooExtractSource    *m.Signal[string]
+	TabooExtractNote      *m.Signal[string]
+	TabooExtractBusy      *m.Signal[bool]
+	TabooExtractError     *m.Signal[string]
+	TabooExtractPreview   *m.Signal[[]ExtractedTabooItem]
+
+	TemplateSyncOpen      *m.Signal[bool]
+	TemplateSyncKind      *m.Signal[string] // "style" | "taboo"
+	TemplateGlobalItems   *m.Signal[[]TemplateChoiceItem]
+	TemplateSourceBook    *m.Signal[string]
+	TemplateBookItems     *m.Signal[[]TemplateChoiceItem]
+
+	SelectedOutlineChapterID *m.Signal[string]
+	OutlineEditingSummary    *m.Signal[bool]
+	OutlineSummaryDraft      *m.Signal[string]
 
 	// Dialogs, Filters & Chapter Move
 	SearchOpen     *m.Signal[bool]
@@ -228,6 +346,19 @@ func (a *App) startAICall() *aiCall {
 	return call
 }
 
+func (a *App) startAICallForBook() *aiCall {
+	a.CancelAICall()
+	ctx, cancel := context.WithCancel(context.Background())
+	call := &aiCall{
+		ctx: ctx, cancel: cancel,
+		book: a.CurrentBookDir.Peek(),
+	}
+	a.aiMu.Lock()
+	a.aiCurrent = call
+	a.aiMu.Unlock()
+	return call
+}
+
 func (a *App) finishAICall(call *aiCall) {
 	a.aiMu.Lock()
 	if a.aiCurrent == call {
@@ -245,8 +376,16 @@ func (a *App) postAI(call *aiCall, done bool, apply func()) {
 		a.aiMu.Lock()
 		active := a.aiCurrent == call
 		a.aiMu.Unlock()
-		if active && call.ctx.Err() == nil && call.book == a.editorBook &&
-			call.chapter == a.ActiveChapterID.Peek() && call.file == a.editorFile {
+		if !active || call.ctx.Err() != nil {
+			return
+		}
+		if call.chapter == "" {
+			if call.book == a.CurrentBookDir.Peek() {
+				apply()
+			}
+			return
+		}
+		if call.book == a.editorBook && call.chapter == a.ActiveChapterID.Peek() && call.file == a.editorFile {
 			apply()
 		}
 	})
@@ -261,6 +400,11 @@ func (a *App) CancelAICall() {
 		call.cancel()
 		a.ReviewBusy.Set(false)
 		a.AIQuickBusy.Set(false)
+		a.SummaryBusy.Set(false)
+		a.CharAIBusy.Set(false)
+		a.WorldAIBusy.Set(false)
+		a.StyleExtractBusy.Set(false)
+		a.TabooExtractBusy.Set(false)
 	}
 }
 
@@ -412,6 +556,8 @@ func NewApp(cfg *config.Config, cfgPath string, repo *store.FSRepo, idx *store.S
 		WorldEntries:        m.NewSignalFunc([]*model.WorldEntry(nil), func(x, y []*model.WorldEntry) bool { return false }),
 		Foreshadows:         m.NewSignalFunc([]model.Foreshadowing(nil), func(x, y []model.Foreshadowing) bool { return false }),
 		Timeline:            m.NewSignalFunc([]model.TimelineEvent(nil), func(x, y []model.TimelineEvent) bool { return false }),
+		StyleGuides:         m.NewSignalFunc([]model.StyleGuide(nil), func(x, y []model.StyleGuide) bool { return false }),
+		TabooRules:          m.NewSignalFunc([]model.TabooRule(nil), func(x, y []model.TabooRule) bool { return false }),
 		ActiveView:          m.NewSignal(ViewEditor),
 		ChapterTitle:        m.NewSignal(""),
 		ChapterSummary:      m.NewSignal(""),
@@ -428,6 +574,14 @@ func NewApp(cfg *config.Config, cfgPath string, repo *store.FSRepo, idx *store.S
 		UIFontSize:          m.NewSignal(float32(cfg.UIFontSize)),
 		ZenMode:             m.NewSignal(false),
 		SidebarOpen:         m.NewSignal(true),
+		SidebarWidth:        m.NewSignal(cfg.SidebarWidth),
+		InspectorWidth:      m.NewSignal(cfg.InspectorWidth),
+		DetailSplitWidth:    m.NewSignal(float32(300)),
+		FolderWorldOpen:     m.NewSignal(false),
+		FolderCharsOpen:     m.NewSignal(false),
+		FolderFSOpen:        m.NewSignal(false),
+		FolderChaptersOpen:  m.NewSignal(true),
+		CollapsedVolumes:    m.NewSignalFunc(map[string]bool{}, func(x, y map[string]bool) bool { return false }),
 		IsDark:              m.NewSignal(cfg.ThemeMode == "dark"),
 		SyncStatus:          m.NewSignal("云同步就绪"),
 		Conflicts:           m.NewSignalFunc([]syncpkg.ConflictCopy(nil), func(x, y []syncpkg.ConflictCopy) bool { return false }),
@@ -435,6 +589,11 @@ func NewApp(cfg *config.Config, cfgPath string, repo *store.FSRepo, idx *store.S
 		AIQuickPrompt:       m.NewSignal("检查本章描写与角色状态日志是否有矛盾？"),
 		AIQuickOutput:       m.NewSignal(""),
 		AIQuickBusy:         m.NewSignal(false),
+		SummaryBusy:         m.NewSignal(false),
+		SummaryExpanded:     m.NewSignal(false),
+		SummaryEditing:      m.NewSignal(false),
+		SummaryStateChanges: m.NewSignalFunc([]ai.SuggestedStateChange(nil), func(x, y []ai.SuggestedStateChange) bool { return false }),
+		ReviewKind:          m.NewSignal(ReviewKindLogic),
 		ReviewOpen:          m.NewSignal(false),
 		ReviewTitle:         m.NewSignal(""),
 		ReviewProvider:      m.NewSignal(""),
@@ -443,7 +602,89 @@ func NewApp(cfg *config.Config, cfgPath string, repo *store.FSRepo, idx *store.S
 		ReviewSegments:      m.NewSignalFunc([]editor.DiffSegment(nil), func(x, y []editor.DiffSegment) bool { return false }),
 		ReviewProposed:      m.NewSignal(""),
 		ReviewBusy:          m.NewSignal(false),
-		SearchOpen:          m.NewSignal(false),
+		MentionOpen:         m.NewSignal(false),
+		MentionQuery:        m.NewSignal(""),
+		MentionAtRune:       m.NewSignal(0),
+		MentionCursorRune:   m.NewSignal(0),
+		MentionSelected:     m.NewSignal(0),
+		MentionItems:        m.NewSignalFunc([]MentionCandidate(nil), func(x, y []MentionCandidate) bool { return false }),
+		SelectedCharID:      m.NewSignal(""),
+		CharDialogOpen:      m.NewSignal(false),
+		CharDialogMode:      m.NewSignal("create"),
+		CharFormName:        m.NewSignal(""),
+		CharFormRealm:       m.NewSignal(""),
+		CharFormTags:        m.NewSignal(""),
+		CharFormWeapons:     m.NewSignal(""),
+		CharFormState:       m.NewSignal(""),
+		CharFormBio:         m.NewSignal(""),
+		CharFormLinkedChapter: m.NewSignal(false),
+		CharNewStateChapter: m.NewSignal(""),
+		CharNewStateText:    m.NewSignal(""),
+		CharAIPanelOpen:     m.NewSignal(false),
+		CharAIMode:          m.NewSignal("new"),
+		CharAIPrompt:        m.NewSignal(""),
+		CharAIBusy:          m.NewSignal(false),
+		CharAIError:         m.NewSignal(""),
+		CharAIPreview:       m.NewSignal[*model.Character](nil),
+		SelectedWorldID:     m.NewSignal(""),
+		WorldDialogOpen:     m.NewSignal(false),
+		WorldDialogMode:     m.NewSignal("create"),
+		WorldFormTitle:      m.NewSignal(""),
+		WorldFormCategory:   m.NewSignal(""),
+		WorldFormContent:    m.NewSignal(""),
+		WorldAIPanelOpen:    m.NewSignal(false),
+		WorldAIMode:         m.NewSignal("new"),
+		WorldAIPrompt:       m.NewSignal(""),
+		WorldAIBusy:         m.NewSignal(false),
+		WorldAIError:        m.NewSignal(""),
+		WorldAIPreview:      m.NewSignal[*model.WorldEntry](nil),
+		SelectedForeshadowID: m.NewSignal(""),
+		FSDialogOpen:        m.NewSignal(false),
+		FSDialogMode:        m.NewSignal("create"),
+		FSFormTitle:         m.NewSignal(""),
+		FSFormStatus:        m.NewSignal(FSFilterPlanted),
+		FSFormPlantedChapter: m.NewSignal(""),
+		FSFormRelatedIDs:    m.NewSignalFunc([]string(nil), func(x, y []string) bool { return false }),
+		FSFormRule:          m.NewSignal(""),
+		SelectedTimelineID:  m.NewSignal(""),
+		TLFormAnchor:        m.NewSignal(""),
+		TLFormEvent:         m.NewSignal(""),
+		TLFormChapter:       m.NewSignal(""),
+		TLFormCharIDs:       m.NewSignalFunc([]string(nil), func(x, y []string) bool { return false }),
+		SelectedStyleID:     m.NewSignal(""),
+		StyleFormTitle:      m.NewSignal(""),
+		StyleFormCategory:   m.NewSignal(""),
+		StyleFormEnabled:    m.NewSignal(true),
+		StyleFormSource:     m.NewSignal(""),
+		StyleFormContent:    m.NewSignal(""),
+		StyleExtractOpen:    m.NewSignal(false),
+		StyleExtractSource:  m.NewSignal(""),
+		StyleExtractNote:    m.NewSignal(""),
+		StyleExtractBusy:    m.NewSignal(false),
+		StyleExtractError:   m.NewSignal(""),
+		StyleExtractPreview: m.NewSignalFunc([]ExtractedStyleItem(nil), func(x, y []ExtractedStyleItem) bool { return false }),
+		SelectedTabooID:     m.NewSignal(""),
+		TabooFormTitle:      m.NewSignal(""),
+		TabooFormCategory:   m.NewSignal(""),
+		TabooFormSeverity:   m.NewSignal("提醒"),
+		TabooFormEnabled:    m.NewSignal(true),
+		TabooFormSource:     m.NewSignal(""),
+		TabooFormDesc:       m.NewSignal(""),
+		TabooExtractOpen:    m.NewSignal(false),
+		TabooExtractSource:  m.NewSignal(""),
+		TabooExtractNote:    m.NewSignal(""),
+		TabooExtractBusy:    m.NewSignal(false),
+		TabooExtractError:   m.NewSignal(""),
+		TabooExtractPreview: m.NewSignalFunc([]ExtractedTabooItem(nil), func(x, y []ExtractedTabooItem) bool { return false }),
+		TemplateSyncOpen:    m.NewSignal(false),
+		TemplateSyncKind:    m.NewSignal("style"),
+		TemplateGlobalItems: m.NewSignalFunc([]TemplateChoiceItem(nil), func(x, y []TemplateChoiceItem) bool { return false }),
+		TemplateSourceBook:  m.NewSignal(""),
+		TemplateBookItems:   m.NewSignalFunc([]TemplateChoiceItem(nil), func(x, y []TemplateChoiceItem) bool { return false }),
+		SelectedOutlineChapterID: m.NewSignal(""),
+		OutlineEditingSummary:    m.NewSignal(false),
+		OutlineSummaryDraft:      m.NewSignal(""),
+		SearchOpen:               m.NewSignal(false),
 		SearchQuery:         m.NewSignal(""),
 		SearchResults:       m.NewSignalFunc([]store.SearchResult(nil), func(x, y []store.SearchResult) bool { return false }),
 		HistoryOpen:         m.NewSignal(false),
@@ -583,16 +824,30 @@ func (a *App) clearBookState() {
 	a.WorldEntries.Set(nil)
 	a.Foreshadows.Set(nil)
 	a.Timeline.Set(nil)
+	a.StyleGuides.Set(nil)
+	a.TabooRules.Set(nil)
 	a.ActiveChapterID.Set("")
 	a.editorBook, a.editorFile, a.editorRevision = "", "", ""
 	a.ChapterTitle.Set("")
 	a.ChapterSummary.Set("")
 	a.ChapterStatus.Set(string(model.ChapterDrafting))
+	a.SummaryExpanded.Set(false)
+	a.SummaryEditing.Set(false)
+	a.SummaryStateChanges.Set(nil)
+	a.SelectedOutlineChapterID.Set("")
+	a.OutlineEditingSummary.Set(false)
+	a.OutlineSummaryDraft.Set("")
 	a.Bridge.LoadMarkdown("")
 	a.Dirty.Set(false)
 	a.ReviewOpen.Set(false)
 	a.SnapshotCount.Set(0)
 	a.HistoryList.Set(nil)
+	a.selectCharacterByID("")
+	a.selectWorldByID("")
+	a.selectForeshadowByID("")
+	a.selectTimelineByID("")
+	a.selectStyleByID("")
+	a.selectTabooByID("")
 	a.recomputeWordCount()
 }
 
@@ -604,6 +859,8 @@ type loadedBook struct {
 	worlds      []*model.WorldEntry
 	foreshadows []model.Foreshadowing
 	timeline    []model.TimelineEvent
+	styles      []model.StyleGuide
+	taboos      []model.TabooRule
 }
 
 func readBook(repo *store.FSRepo, dirName string) (*loadedBook, error) {
@@ -631,8 +888,16 @@ func readBook(repo *store.FSRepo, dirName string) (*loadedBook, error) {
 	if err != nil {
 		return nil, err
 	}
+	styles, err := repo.LoadStyleGuides(dirName)
+	if err != nil {
+		return nil, err
+	}
+	taboos, err := repo.LoadTabooRules(dirName)
+	if err != nil {
+		return nil, err
+	}
 
-	return &loadedBook{book, chapters, broken, chars, worlds, fss, tl}, nil
+	return &loadedBook{book, chapters, broken, chars, worlds, fss, tl, styles, taboos}, nil
 }
 
 func (a *App) loadBook(dirName string) error {
@@ -664,6 +929,8 @@ func (a *App) showBook(loaded *loadedBook) {
 	a.WorldEntries.Set(loaded.worlds)
 	a.Foreshadows.Set(loaded.foreshadows)
 	a.Timeline.Set(loaded.timeline)
+	a.StyleGuides.Set(loaded.styles)
+	a.TabooRules.Set(loaded.taboos)
 
 	if a.Index != nil {
 		_ = a.Index.Rebuild(a.Repo, dirName)
@@ -675,10 +942,13 @@ func (a *App) showBook(loaded *loadedBook) {
 		a.editorBook, a.editorFile, a.editorRevision = "", "", ""
 		a.ChapterTitle.Set("")
 		a.ChapterSummary.Set("")
+		a.SummaryEditing.Set(false)
+		a.SummaryStateChanges.Set(nil)
 		a.Bridge.LoadMarkdown("")
 		a.Dirty.Set(false)
 		a.recomputeWordCount()
 	}
+	a.syncMasterDetailSelections()
 }
 func (a *App) selectBookByTitle(title string) {
 	for _, b := range a.Books.Peek() {
@@ -847,7 +1117,12 @@ func (a *App) showChapter(target *model.Chapter) {
 		}
 	}
 	a.ReviewBusy.Set(false)
+	a.SummaryBusy.Set(false)
+	a.SummaryExpanded.Set(false)
+	a.SummaryEditing.Set(false)
+	a.SummaryStateChanges.Set(nil)
 	a.ActiveChapterID.Set(target.ID)
+	a.selectOutlineChapter(target.ID)
 	a.ChapterTitle.Set(target.Title)
 	a.ChapterSummary.Set(target.Summary)
 	a.ChapterStatus.Set(string(target.Status))
@@ -856,6 +1131,7 @@ func (a *App) showChapter(target *model.Chapter) {
 	a.ReviewOpen.Set(false)
 	a.recomputeWordCount()
 	a.refreshSnapshotCount()
+	a.refreshCharChapterLink()
 }
 
 func (a *App) recomputeWordCount() {
@@ -981,6 +1257,7 @@ func (a *App) StartAutoSaveTimer() {
 
 func (a *App) StopBackground() {
 	a.CancelAICall()
+	a.persistLayoutWidths()
 	a.tickerMu.Lock()
 	if a.stopTicker != nil {
 		close(a.stopTicker)
@@ -996,6 +1273,18 @@ func (a *App) StopBackground() {
 	}
 	if a.Index != nil {
 		_ = a.Index.Close()
+	}
+}
+
+func (a *App) persistLayoutWidths() {
+	if a.Cfg == nil {
+		return
+	}
+	a.Cfg.SidebarWidth = a.SidebarWidth.Peek()
+	a.Cfg.InspectorWidth = a.InspectorWidth.Peek()
+	a.Cfg.Normalize()
+	if a.CfgPath != "" {
+		_ = a.Cfg.Save(a.CfgPath)
 	}
 }
 
@@ -1113,6 +1402,21 @@ func (a *App) activeProvider() ai.Provider {
 }
 
 func (a *App) RunConflictCheck(selection string) {
+	a.RunReviewCheck(ReviewKindLogic, selection)
+}
+
+func reviewKindTitle(kind ReviewKind) string {
+	switch kind {
+	case ReviewKindTaboo:
+		return "雷点规避体检"
+	case ReviewKindStyle:
+		return "文风规范体检"
+	default:
+		return "逻辑冲突体检"
+	}
+}
+
+func (a *App) RunReviewCheck(kind ReviewKind, selection string) {
 	book := a.currentBook()
 	ch := a.currentChapter()
 	if book == nil || ch == nil {
@@ -1136,11 +1440,20 @@ func (a *App) RunConflictCheck(selection string) {
 	if start == end {
 		sessionOriginal = a.Bridge.PlainText()
 	}
-	bundle := ai.AssembleContext(book, a.Chapters.Peek(), ch, a.Characters.Peek(), a.WorldEntries.Peek(), a.Foreshadows.Peek(), target)
+	bundle := ai.AssembleContextWithExtras(book, a.Chapters.Peek(), ch, a.Characters.Peek(), a.WorldEntries.Peek(), a.Foreshadows.Peek(), target, ai.ContextExtras{
+		Timeline: a.Timeline.Peek(),
+	})
 	prov := a.activeProvider()
 
-	sess := editor.NewReviewSession("逻辑冲突检查", prov.Name(), bundle.Pills, start, end, sessionOriginal)
+	title := reviewKindTitle(kind)
+	if start != end {
+		title += "（选区）"
+	} else {
+		title += "（全章）"
+	}
+	sess := editor.NewReviewSession(title, prov.Name(), bundle.Pills, start, end, sessionOriginal)
 	a.ReviewSession = sess
+	a.ReviewKind.Set(kind)
 	a.ReviewTitle.Set(sess.Title)
 	a.ReviewProvider.Set(prov.Name())
 	a.ReviewPills.Set(bundle.Pills)
@@ -1151,7 +1464,16 @@ func (a *App) RunConflictCheck(selection string) {
 	a.ReviewBusy.Set(true)
 	a.ReviewOpen.Set(true)
 
-	req := ai.BuildConflictCheckPrompt(bundle, ch, target)
+	var req ai.ChatRequest
+	switch kind {
+	case ReviewKindTaboo:
+		req = ai.BuildTabooCheckPrompt(bundle, ch, target, a.TabooRules.Peek())
+	case ReviewKindStyle:
+		req = ai.BuildStyleCheckPrompt(bundle, ch, target, a.StyleGuides.Peek())
+	default:
+		req = ai.BuildConflictCheckPrompt(bundle, ch, target)
+	}
+
 	go func() {
 		var buf strings.Builder
 		err := prov.StreamChat(call.ctx, req, func(tok string) {
@@ -1159,29 +1481,42 @@ func (a *App) RunConflictCheck(selection string) {
 		})
 		a.postAI(call, true, func() {
 			a.ReviewBusy.Set(false)
+			var baseConflicts []editor.ConflictItem
+			if kind == ReviewKindLogic {
+				baseConflicts = a.localRuleHints(book, ch, target)
+			}
 			if err != nil {
-				// No rewrite is invented locally: a hard-coded replacement only
-				// fits one demo chapter and would corrupt anyone else's prose.
-				conflicts := a.localRuleHints(book, ch, target)
-				conflicts = append(conflicts, editor.ConflictItem{
+				baseConflicts = append(baseConflicts, editor.ConflictItem{
 					Evidence: "提示",
-					Message:  "远端服务未就绪（" + err.Error() + "），已展示本地状态日志校验结果",
+					Message:  "远端服务未就绪（" + err.Error() + "）",
 				})
-				sess.SetConflictsOnly(conflicts)
-				a.ReviewConflicts.Set(conflicts)
+				sess.SetConflictsOnly(baseConflicts)
+				a.ReviewConflicts.Set(baseConflicts)
 				a.ReviewSegments.Set(nil)
 				a.ReviewProposed.Set("")
 				return
 			}
-			proposed := strings.TrimSpace(buf.String())
+			issues, proposed := ai.ParseReviewResponse(buf.String())
+			for _, iss := range issues {
+				baseConflicts = append(baseConflicts, editor.ConflictItem{
+					Evidence: iss.Evidence,
+					Message:  iss.Message,
+				})
+			}
 			if proposed == "" {
-				sess.SetConflictsOnly(a.localRuleHints(book, ch, target))
+				if len(baseConflicts) == 0 {
+					baseConflicts = append(baseConflicts, editor.ConflictItem{
+						Evidence: "体检结果",
+						Message:  "未发现明显问题。",
+					})
+				}
+				sess.SetConflictsOnly(baseConflicts)
 				a.ReviewConflicts.Set(sess.Conflicts)
 				a.ReviewSegments.Set(nil)
 				a.ReviewProposed.Set("")
 				return
 			}
-			sess.SetProposal(a.localRuleHints(book, ch, target), proposed)
+			sess.SetProposal(baseConflicts, proposed)
 			a.ReviewConflicts.Set(sess.Conflicts)
 			a.ReviewSegments.Set(sess.Segments)
 			a.ReviewProposed.Set(sess.ProposedText)
@@ -1280,17 +1615,20 @@ func (a *App) RunQuickAI() {
 	if prompt == "" {
 		return
 	}
+	a.MentionOpen.Set(false)
 	draft := *ch
 	draft.Body = a.Bridge.Markdown()
 	ch = &draft
-	bundle := ai.AssembleContext(book, a.Chapters.Peek(), ch, a.Characters.Peek(), a.WorldEntries.Peek(), a.Foreshadows.Peek(), prompt)
+	bundle := ai.AssembleContextWithExtras(book, a.Chapters.Peek(), ch, a.Characters.Peek(), a.WorldEntries.Peek(), a.Foreshadows.Peek(), prompt, ai.ContextExtras{
+		Timeline: a.Timeline.Peek(),
+	})
 	prov := a.activeProvider()
 
 	call := a.startAICall()
 	a.AIQuickBusy.Set(true)
 	a.AIQuickOutput.Set("")
 	req := ai.ChatRequest{
-		SystemPrompt: "你是长篇小说创作助手，仅依据拼装的设定与状态日志回答。",
+		SystemPrompt: "你是长篇小说创作助手，请依据拼装的设定、时间线与状态日志回答，结构清晰（可使用小标题与要点列表）。",
 		Messages:     []ai.ChatMessage{{Role: "user", Content: bundle.PromptText + "\n## 用户指令\n" + prompt}},
 		Temperature:  0.4,
 	}
@@ -1318,16 +1656,23 @@ func (a *App) GenerateChapterSummary() {
 	draft := *ch
 	draft.Body = a.Bridge.Markdown()
 	ch = &draft
-	bundle := ai.AssembleContext(book, a.Chapters.Peek(), ch, a.Characters.Peek(), a.WorldEntries.Peek(), a.Foreshadows.Peek(), "")
+	bundle := ai.AssembleContextWithExtras(book, a.Chapters.Peek(), ch, a.Characters.Peek(), a.WorldEntries.Peek(), a.Foreshadows.Peek(), "", ai.ContextExtras{
+		Timeline: a.Timeline.Peek(),
+	})
 	prov := a.activeProvider()
 	req := ai.BuildChapterSummaryPrompt(bundle, ch)
 
-	a.toast("正在生成本章摘要...")
+	a.SummaryBusy.Set(true)
+	a.SummaryExpanded.Set(true)
+	a.SummaryEditing.Set(false)
+	a.SummaryStateChanges.Set(nil)
+	a.toast("正在生成本章摘要与状态变化...")
 	call := a.startAICall()
 	go func() {
 		var sb strings.Builder
 		err := prov.StreamChat(call.ctx, req, func(tok string) { sb.WriteString(tok) })
 		a.postAI(call, true, func() {
+			a.SummaryBusy.Set(false)
 			if err != nil || strings.TrimSpace(sb.String()) == "" {
 				runes := []rune(strings.Join(strings.Fields(a.Bridge.PlainText()), ""))
 				if len(runes) > 48 {
@@ -1335,14 +1680,63 @@ func (a *App) GenerateChapterSummary() {
 				} else {
 					ch.Summary = string(runes)
 				}
+				a.SummaryStateChanges.Set(nil)
 			} else {
-				ch.Summary = strings.TrimSpace(sb.String())
+				res := ai.ParseChapterSummaryResult(sb.String())
+				ch.Summary = res.Summary
+				a.SummaryStateChanges.Set(res.StateChanges)
 			}
 			a.ChapterSummary.Set(ch.Summary)
 			a.Dirty.Set(true)
-			a.toast("已更新本章摘要（保存后将写入章节元数据）")
+			a.toast("已更新本章摘要与状态建议（保存后将写入章节元数据）")
 		})
 	}()
+}
+
+func (a *App) ApplySummaryStateChange(idx int) {
+	book := a.currentBook()
+	ch := a.currentChapter()
+	if book == nil || ch == nil {
+		return
+	}
+	changes := a.SummaryStateChanges.Peek()
+	if idx < 0 || idx >= len(changes) {
+		return
+	}
+	item := changes[idx]
+	chars := a.Characters.Peek()
+	var target *model.Character
+	for _, c := range chars {
+		if strings.EqualFold(strings.TrimSpace(c.Name), strings.TrimSpace(item.CharacterName)) ||
+			strings.Contains(c.Name, item.CharacterName) {
+			target = c
+			break
+		}
+	}
+	if target == nil {
+		a.toast("未在角色档案中找到「" + item.CharacterName + "」，请先创建该角色")
+		return
+	}
+	order := book.ChapterOrderMap()
+	target.StateLog = append(target.StateLog, model.StateLogEntry{
+		ChapterID:  ch.ID,
+		ChapterSeq: order[ch.ID],
+		Label:      item.Label,
+		UpdatedAt:  time.Now().Format(time.RFC3339),
+	})
+	target.CurrentState = item.Label
+	if err := a.Repo.SaveCharacter(book.DirName, target); err != nil {
+		a.toast("保存角色状态失败: " + err.Error())
+		return
+	}
+	a.Characters.Set(slices.Clone(chars))
+	a.reindexBook(book.DirName)
+	next := slices.Delete(slices.Clone(changes), idx, idx+1)
+	a.SummaryStateChanges.Set(next)
+	if a.SelectedCharID.Peek() == target.ID {
+		a.selectCharacterByID(target.ID)
+	}
+	a.toast(fmt.Sprintf("已为「%s」追加%s状态记录", target.Name, a.chapterDisplayNum(ch.ID)))
 }
 
 func (a *App) RunSearch(query string) {
@@ -1879,6 +2273,8 @@ func (a *App) SaveAppConfig() {
 
 	a.Cfg.Updater.GitHubRepo = strings.TrimSpace(a.SettingUpdateRepo.Peek())
 	a.Cfg.Updater.AutoCheckOnStartup = a.SettingAutoUpdate.Peek()
+	a.Cfg.SidebarWidth = a.SidebarWidth.Peek()
+	a.Cfg.InspectorWidth = a.InspectorWidth.Peek()
 	a.Cfg.Normalize()
 
 	if a.CfgPath == "" {

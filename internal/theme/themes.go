@@ -54,6 +54,8 @@ func Colors() ColorSet {
 		DiffDeleteFg:  s.LightDark(s.Hex("#A63720"), s.Hex("#FCA5A5")),
 		DiffInsertBg:  s.LightDark(s.RGBA(74, 124, 89, 0.14), s.RGBA(16, 185, 129, 0.18)),
 		DiffInsertFg:  s.LightDark(s.Hex("#2F5E3E"), s.Hex("#6EE7B7")),
+		MentionFg:     s.LightDark(s.Hex("#1D4ED8"), s.Hex("#60A5FA")),
+		MentionBg:     s.LightDark(s.RGBA(37, 99, 235, 0.12), s.RGBA(96, 165, 250, 0.18)),
 	}
 }
 

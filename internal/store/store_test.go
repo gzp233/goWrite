@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gzp233/goWrite/internal/model"
 )
 
 func TestFSRepoBootstrapReorderAndExport(t *testing.T) {
@@ -431,5 +433,85 @@ func TestSnapshotIsCompressedAndBackwardCompatible(t *testing.T) {
 	// Restoring from a compressed snapshot returns the original text.
 	if got, err := snaps.Restore("b1", "ch_1", list[len(list)-1].ID, "cur"); err != nil && got == "" {
 		t.Fatalf("restore failed: %v", err)
+	}
+}
+
+func TestWikiDeleteAndStyleTabooTemplates(t *testing.T) {
+	ws := t.TempDir()
+	repo := NewFSRepo(ws)
+	if err := repo.EnsureBootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	bookDir := "《天道破晓》"
+
+	// Character & WorldEntry delete
+	c := &model.Character{ID: "char_tmp", FileName: "char_tmp.md", Name: "临时角色"}
+	if err := repo.SaveCharacter(bookDir, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.DeleteCharacter(bookDir, c.FileName); err != nil {
+		t.Fatalf("DeleteCharacter failed: %v", err)
+	}
+	chars, _ := repo.LoadCharacters(bookDir)
+	for _, ch := range chars {
+		if ch.ID == "char_tmp" {
+			t.Fatal("deleted character still loaded")
+		}
+	}
+
+	w := &model.WorldEntry{ID: "world_tmp", FileName: "world_tmp.md", Title: "临时设定"}
+	if err := repo.SaveWorldEntry(bookDir, w); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.DeleteWorldEntry(bookDir, w.FileName); err != nil {
+		t.Fatalf("DeleteWorldEntry failed: %v", err)
+	}
+	if err := repo.DeleteCharacter(bookDir, "../escape.md"); err == nil {
+		t.Fatal("expected traversal filename rejected")
+	}
+
+	// StyleGuide & TabooRule persistence
+	styles := []model.StyleGuide{{ID: "s1", Title: "快节奏开篇", Category: "节奏", Enabled: true, Content: "前三段入冲突"}}
+	if err := repo.SaveStyleGuides(bookDir, styles); err != nil {
+		t.Fatal(err)
+	}
+	loadedStyles, err := repo.LoadStyleGuides(bookDir)
+	if err != nil || len(loadedStyles) != 1 || loadedStyles[0].Title != "快节奏开篇" {
+		t.Fatalf("LoadStyleGuides mismatch: %+v err=%v", loadedStyles, err)
+	}
+
+	taboos := []model.TabooRule{{ID: "t1", Title: "禁止降智", Category: "人设", Severity: "high", Enabled: true, Description: "不放虎归山"}}
+	if err := repo.SaveTabooRules(bookDir, taboos); err != nil {
+		t.Fatal(err)
+	}
+	loadedTaboos, err := repo.LoadTabooRules(bookDir)
+	if err != nil || len(loadedTaboos) != 1 || loadedTaboos[0].Severity != "high" {
+		t.Fatalf("LoadTabooRules mismatch: %+v err=%v", loadedTaboos, err)
+	}
+
+	// Global templates: builtins when missing, merge dedupe, save & reload
+	tplDir := filepath.Join(t.TempDir(), "templates")
+	builtins, err := LoadGlobalStyleTemplates(tplDir)
+	if err != nil || len(builtins) == 0 {
+		t.Fatalf("expected builtin style templates, got %+v err=%v", builtins, err)
+	}
+	merged, added := MergeStyleGuides(builtins, append(styles, builtins[0]), func() string { return "new_id" })
+	if added != 1 || len(merged) != len(builtins)+1 {
+		t.Fatalf("expected 1 deduplicated style merged, added=%d len=%d", added, len(merged))
+	}
+	if err := SaveGlobalStyleTemplates(tplDir, merged); err != nil {
+		t.Fatal(err)
+	}
+	reloadedTpls, err := LoadGlobalStyleTemplates(tplDir)
+	if err != nil || len(reloadedTpls) != len(merged) {
+		t.Fatalf("reloaded global style templates mismatch: %d vs %d err=%v", len(reloadedTpls), len(merged), err)
+	}
+
+	tabooBuiltins, err := LoadGlobalTabooTemplates(tplDir)
+	if err != nil || len(tabooBuiltins) == 0 {
+		t.Fatalf("expected builtin taboo templates, got %+v err=%v", tabooBuiltins, err)
+	}
+	if err := SaveGlobalTabooTemplates(tplDir, tabooBuiltins); err != nil {
+		t.Fatal(err)
 	}
 }

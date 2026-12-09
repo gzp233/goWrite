@@ -137,3 +137,30 @@ func TestConfigCannotBeSavedInsideWorkspace(t *testing.T) {
 		t.Fatalf("sensitive config was written to the workspace: %v", err)
 	}
 }
+
+func TestSidebarAndInspectorWidthsNormalizeAndPersist(t *testing.T) {
+	cfg := Default()
+	if cfg.SidebarWidth != 256 || cfg.InspectorWidth != 340 {
+		t.Fatalf("unexpected default panel widths: sidebar=%v inspector=%v", cfg.SidebarWidth, cfg.InspectorWidth)
+	}
+	cfg.SidebarWidth = 80
+	cfg.InspectorWidth = 900
+	cfg.Normalize()
+	if cfg.SidebarWidth != 180 || cfg.InspectorWidth != 560 {
+		t.Fatalf("expected clamped widths (180, 560), got (%v, %v)", cfg.SidebarWidth, cfg.InspectorWidth)
+	}
+
+	path := filepath.Join(t.TempDir(), "GoWrite", "config.yaml")
+	cfg.SidebarWidth = 300
+	cfg.InspectorWidth = 410
+	if err := cfg.Save(path); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	reloaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if reloaded.SidebarWidth != 300 || reloaded.InspectorWidth != 410 {
+		t.Fatalf("expected persisted widths (300, 410), got (%v, %v)", reloaded.SidebarWidth, reloaded.InspectorWidth)
+	}
+}

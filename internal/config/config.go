@@ -30,6 +30,8 @@ type Config struct {
 	EditorFontSize      int           `yaml:"editor_font_size"`
 	UIFont              string        `yaml:"ui_font"`
 	UIFontSize          int           `yaml:"ui_font_size"`
+	SidebarWidth        float32       `yaml:"sidebar_width,omitempty"`
+	InspectorWidth      float32       `yaml:"inspector_width,omitempty"`
 	AI                  AIConfig      `yaml:"ai"`
 	Sync                SyncConfig    `yaml:"sync"`
 	Updater             UpdaterConfig `yaml:"updater"`
@@ -89,6 +91,8 @@ func Default() *Config {
 		EditorFontSize:      17,
 		UIFont:              "",
 		UIFontSize:          14,
+		SidebarWidth:        256,
+		InspectorWidth:      340,
 		AI: AIConfig{
 			DefaultProvider: "deepseek",
 			DeepSeek: DeepSeekConfig{
@@ -174,6 +178,20 @@ func (c *Config) Normalize() {
 		c.UIFontSize = 12
 	} else if c.UIFontSize > 20 {
 		c.UIFontSize = 20
+	}
+	if c.SidebarWidth <= 0 {
+		c.SidebarWidth = def.SidebarWidth
+	} else if c.SidebarWidth < 180 {
+		c.SidebarWidth = 180
+	} else if c.SidebarWidth > 420 {
+		c.SidebarWidth = 420
+	}
+	if c.InspectorWidth <= 0 {
+		c.InspectorWidth = def.InspectorWidth
+	} else if c.InspectorWidth < 260 {
+		c.InspectorWidth = 260
+	} else if c.InspectorWidth > 560 {
+		c.InspectorWidth = 560
 	}
 	if c.AI.DefaultProvider == "" {
 		c.AI.DefaultProvider = "deepseek"

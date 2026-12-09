@@ -49,4 +49,6 @@ type ColorSet struct {
 	DiffDeleteFg  s.Color
 	DiffInsertBg  s.Color
 	DiffInsertFg  s.Color
+	MentionFg     s.Color
+	MentionBg     s.Color
 }

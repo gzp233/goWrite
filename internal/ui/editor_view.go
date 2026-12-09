@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	m "github.com/egoist/mygo/ui"
@@ -33,36 +34,25 @@ func (a *App) editorView() {
 			).Children(func() {
 				m.Text(func() string {
 					return fmt.Sprintf("%s · 状态：%s", a.chapterDisplayNum(a.ActiveChapterID.Get()), chapterStatusToLabel(a.ChapterStatus.Get()))
-				}).Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
+				}).Style(a.uiCaption(), s.TextColor(a.colors.TextSecondary)).Selectable()
 
 				m.TextInput(a.ChapterTitle).Placeholder("章节标题").OnChange(func() {
 					a.Dirty.Set(true)
 				}).Style(
-					s.FontSize(22),
+					s.Font(a.editorFontFamily),
+					s.FontSize(func() float32 { return a.FontSize.Get() + 5 }),
 					s.FontWeight(s.Bold),
 					s.Width(s.Fill),
 				)
 
-				// Chapter Summary bar
-				m.Row().Style(
-					s.Width(s.Fill),
-					s.Padding(10, 12),
-					s.Gap(10),
-					s.Radius(theme.RadiusSmall),
-					s.Background(a.colors.BgBase),
-					s.BorderWidth(1),
-					s.BorderColor(a.colors.BorderSubtle),
-					s.Align(s.Center),
-				).Children(func() {
-					m.Textf("摘要：%s", a.ChapterSummary).Style(s.Grow(1), s.FontSize(13), s.TextColor(a.colors.TextSecondary))
-					m.Button("✨ 生成摘要与状态").OnClick(func() { a.GenerateChapterSummary() })
-				})
+				// Formatted & copyable Chapter Summary card
+				a.chapterSummaryCard()
 
 				// Main WYSIWYG richtext.Editor
 				m.Dynamic(func() {
 					a.Bridge.CNIndent = a.CNIndent.Get()
 					a.Bridge.FontSize = a.FontSize.Get()
-					fontFam := labelToFontFamily(a.EditorFontLabel.Get())
+					fontFam := a.editorFontFamily()
 					richtext.EditorBase(a.Bridge.Doc, richtext.EditorOptions{
 						Label:       "章节正文",
 						Placeholder: "在此开始写作……",
@@ -88,6 +78,127 @@ func (a *App) editorView() {
 		})
 
 		a.editorFooter()
+	})
+}
+
+func (a *App) chapterSummaryCard() {
+	m.Column().Style(
+		s.Width(s.Fill),
+		s.Padding(8, 12),
+		s.Gap(8),
+		s.Radius(theme.RadiusSmall),
+		s.Background(a.colors.BgBase),
+		s.BorderWidth(1),
+		s.BorderColor(a.colors.BorderSubtle),
+	).Children(func() {
+		m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+			m.Button(func() string {
+				if a.SummaryExpanded.Get() {
+					return "▾ 本章摘要"
+				}
+				return "▸ 本章摘要"
+			}).OnClick(func() {
+				a.SummaryExpanded.Update(func(v bool) bool { return !v })
+			}).Style(
+				a.uiCaption(),
+				s.FontWeight(s.Bold),
+				s.TextColor(a.colors.TextSecondary),
+				s.Padding(2, 6),
+				s.NoShrink(true),
+			)
+
+			m.Show(func() bool { return !a.SummaryExpanded.Get() && !a.SummaryBusy.Get() }, func() {
+				m.Button(func() string {
+					if p := singleLinePreviewText(a.ChapterSummary.Get(), 36); p != "" {
+						return p
+					}
+					return "点击展开查看或编辑摘要"
+				}).OnClick(func() {
+					a.SummaryExpanded.Set(true)
+				}).Style(
+					a.uiSmall(),
+					s.TextColor(a.colors.TextSecondary),
+					s.Grow(1),
+					s.MinWidth(0),
+					s.Justify(s.Start),
+					s.SingleLine(true),
+				)
+			})
+
+			m.Show(func() bool { return a.SummaryExpanded.Get() && !a.SummaryBusy.Get() }, func() {
+				m.Spacer()
+			})
+
+			m.Show(a.SummaryBusy.Get, func() {
+				m.Row().Style(s.Gap(6), s.Align(s.Center), s.Grow(1)).Children(func() {
+					m.Spinner()
+					m.Text("正在提炼摘要与状态...").Style(a.uiSmall(), s.TextColor(a.colors.TextSecondary))
+					m.Button("取消").OnClick(func() {
+						a.CancelAICall()
+						a.toast("已取消生成摘要")
+					}).Style(a.uiSmall())
+				})
+			})
+
+			m.Show(a.SummaryExpanded.Get, func() {
+				m.Row().Style(s.Gap(6), s.NoShrink(true)).Children(func() {
+					m.Button("复制").OnClick(func() {
+						a.copyToClipboard(a.ChapterSummary.Peek(), "章节摘要")
+					}).Style(a.uiSmall())
+					m.Button(func() string {
+						if a.SummaryEditing.Get() {
+							return "完成"
+						}
+						return "编辑"
+					}).OnClick(func() {
+						a.SummaryEditing.Update(func(v bool) bool { return !v })
+					}).Style(a.uiSmall())
+				})
+			})
+		})
+
+		m.Show(a.SummaryExpanded.Get, func() {
+			m.Dynamic(func() {
+				if a.SummaryEditing.Get() {
+					m.TextArea(a.ChapterSummary).Placeholder("输入本章剧情摘要（支持 Markdown）...").OnChange(func() {
+						a.Dirty.Set(true)
+					}).Lines(4, 120).Style(s.Width(s.Fill), s.MinHeight(110), a.contentFontStyle())
+					return
+				}
+				a.markdownViewer(a.ChapterSummary.Get, "暂无摘要，可点击上方工具栏「✨ 生成摘要与状态」或「编辑」补充。")
+			})
+
+			m.Dynamic(func() {
+				changes := a.SummaryStateChanges.Get()
+				if len(changes) == 0 {
+					return
+				}
+				m.Column().Style(
+					s.Width(s.Fill),
+					s.Padding(8, 10),
+					s.Gap(6),
+					s.Radius(6),
+					s.Background(a.colors.BgCard),
+					s.BorderWidth(1),
+					s.BorderColor(a.colors.BorderSubtle),
+				).Children(func() {
+					m.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+						m.Text("AI 识别到角色状态变化（可一键追加到角色 state_log）").Style(a.uiSmall(), s.FontWeight(s.Bold), s.TextColor(a.colors.AccentPrimary), s.Grow(1))
+						m.Button("忽略全部").OnClick(func() { a.SummaryStateChanges.Set(nil) }).Style(a.uiSmall())
+					})
+					for i, chg := range changes {
+						idx := i
+						item := chg
+						m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+							m.Text(fmt.Sprintf("• %s：%s", item.CharacterName, item.Label)).Style(a.contentFontStyle(), s.Grow(1)).Selectable()
+							m.Button("＋ 追加到状态日志").OnClick(func() {
+								a.ApplySummaryStateChange(idx)
+							}).Style(a.uiSmall(), s.NoShrink(true))
+						})
+					}
+				})
+			})
+		})
 	})
 }
 
@@ -142,12 +253,26 @@ func (a *App) editorToolbar() {
 		}).Style(s.NoShrink(true))
 
 		m.Button("💾 保存副本").OnClick(func() { a.SaveCurrentChapter("手动保存") }).Style(s.NoShrink(true))
-		m.Button("⚠ 选区/全章检查").OnClick(func() { a.RunConflictCheck("") }).Style(s.NoShrink(true))
-		m.PrimaryButton("✦ 全章逻辑体检").OnClick(func() {
-			ch := a.currentChapter()
-			if ch != nil {
-				a.RunConflictCheck(a.Bridge.Markdown())
+
+		m.PrimaryButton("✦ 逻辑体检").Tooltip("自动检查当前选区，未选区时检查全章").OnClick(func() {
+			a.RunReviewCheck(ReviewKindLogic, "")
+		}).Style(s.NoShrink(true))
+
+		m.Button(func() string {
+			if a.SummaryBusy.Get() {
+				return "✨ 生成摘要中…"
 			}
+			return "✨ 生成摘要与状态"
+		}).Disabled(a.SummaryBusy.Get).OnClick(func() {
+			a.GenerateChapterSummary()
+		}).Style(s.NoShrink(true))
+
+		m.Button("🚫 雷点体检").Tooltip("自动检查当前选区或全章是否触发规避雷点").OnClick(func() {
+			a.RunReviewCheck(ReviewKindTaboo, "")
+		}).Style(s.NoShrink(true))
+
+		m.Button("🎨 文风体检").Tooltip("自动对照文风参考规范体检选区或全章").OnClick(func() {
+			a.RunReviewCheck(ReviewKindStyle, "")
 		}).Style(s.NoShrink(true))
 	})
 }
@@ -162,9 +287,24 @@ func (a *App) reviewDiffCard() {
 		s.BorderWidth(1, 1, 1, 4),
 		s.BorderColor(a.colors.AccentWarning),
 	).Children(func() {
-		m.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-			m.Text(a.ReviewTitle).Style(s.FontWeight(s.Bold), s.FontSize(14), s.Grow(1))
-			m.Text(a.ReviewProvider).Style(s.FontSize(11), s.TextColor(a.colors.TextSecondary))
+		m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+			m.Text(a.ReviewTitle).Style(a.uiHeading(), s.Grow(1)).Selectable()
+			m.Text(a.ReviewProvider).Style(a.uiSmall(), s.TextColor(a.colors.TextSecondary))
+			m.Show(func() bool { return a.ReviewProposed.Get() != "" || len(a.ReviewConflicts.Get()) > 0 }, func() {
+				m.Button("复制建议").OnClick(func() {
+					var sb strings.Builder
+					for _, it := range a.ReviewConflicts.Peek() {
+						fmt.Fprintf(&sb, "- [%s] %s\n", it.Evidence, it.Message)
+					}
+					if prop := strings.TrimSpace(a.ReviewProposed.Peek()); prop != "" {
+						if sb.Len() > 0 {
+							sb.WriteByte('\n')
+						}
+						sb.WriteString(prop)
+					}
+					a.copyToClipboard(sb.String(), "体检结果")
+				}).Style(a.uiSmall())
+			})
 		})
 
 		m.Dynamic(func() {
@@ -182,12 +322,21 @@ func (a *App) reviewDiffCard() {
 		m.Show(a.ReviewBusy.Get, func() {
 			m.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 				m.Spinner()
-				m.Text("正在分析设定与状态日志...").Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary), s.Grow(1))
+				m.Text(func() string {
+					switch a.ReviewKind.Get() {
+					case ReviewKindTaboo:
+						return "正在对照雷点清单进行体检..."
+					case ReviewKindStyle:
+						return "正在对照文风参考规范进行体检..."
+					default:
+						return "正在分析设定与状态日志..."
+					}
+				}).Style(a.uiCaption(), s.TextColor(a.colors.TextSecondary), s.Grow(1))
 				m.Button("取消").OnClick(func() {
 					a.CancelAICall()
 					a.ReviewBusy.Set(false)
 					a.ReviewOpen.Set(false)
-					a.toast("已取消本次 AI 检查")
+					a.toast("已取消本次 AI 体检")
 				})
 			})
 		})
@@ -208,9 +357,9 @@ func (a *App) reviewDiffCard() {
 						s.BorderColor(a.colors.BorderSubtle),
 						s.Gap(4),
 					).Children(func() {
-						m.Text("⚠ "+it.Evidence).Style(s.FontSize(11), s.FontWeight(s.Bold), s.TextColor(a.colors.AccentWarning))
-						m.Text(it.Message).Style(s.FontSize(13))
-					})
+						m.Text("⚠ "+it.Evidence).Style(a.uiSmall(), s.FontWeight(s.Bold), s.TextColor(a.colors.AccentWarning))
+						m.Text(it.Message).Style(a.contentFontStyle())
+					}).Selectable()
 				}
 			})
 		})
@@ -239,12 +388,12 @@ func (a *App) reviewDiffCard() {
 				s.BorderWidth(1),
 				s.BorderColor(a.colors.BorderSubtle),
 			).Children(func() {
-				m.RichText(func() { m.Spans(spans) }).Style(s.FontSize(14), s.LineHeight(1.7))
+				m.RichText(func() { m.Spans(spans) }).Style(a.contentFontStyle(), s.LineHeight(1.7)).Selectable()
 			})
 		})
 
 		m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-			m.Text("采纳前将自动备份历史副本").Style(s.FontSize(11), s.TextColor(a.colors.TextSecondary), s.Grow(1))
+			m.Text("采纳前将自动备份历史副本").Style(a.uiSmall(), s.TextColor(a.colors.TextSecondary), s.Grow(1))
 			m.Button("忽略提示").OnClick(func() {
 				if a.ReviewSession != nil {
 					a.ReviewSession.Dismiss()
@@ -253,10 +402,10 @@ func (a *App) reviewDiffCard() {
 			})
 			m.Button("↻ 重新生成").OnClick(func() {
 				if a.ReviewSession != nil {
-					a.RunConflictCheck(a.ReviewSession.OriginalText)
+					a.RunReviewCheck(a.ReviewKind.Peek(), a.ReviewSession.OriginalText)
 				}
 			})
-			m.PrimaryButton("✓ 采纳优化").OnClick(func() { a.AcceptReviewProposal() })
+			m.PrimaryButton("✓ 采纳优化").Disabled(func() bool { return a.ReviewProposed.Get() == "" }).OnClick(func() { a.AcceptReviewProposal() })
 		})
 	})
 }
@@ -290,13 +439,13 @@ func (a *App) editorFooter() {
 			default:
 				return SaveLabelManualAndClose
 			}
-		}).Style(s.FontSize(11), s.TextColor(a.colors.TextSecondary), s.Grow(1))
+		}).Style(a.uiSmall(), s.TextColor(a.colors.TextSecondary), s.Grow(1))
 
 		m.Text(func() string {
 			if a.Dirty.Get() {
 				return "● 未保存修改"
 			}
 			return "● 已保存"
-		}).Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
+		}).Style(a.uiCaption(), s.TextColor(a.colors.TextSecondary))
 	})
 }

@@ -104,6 +104,27 @@ type TimelineEvent struct {
 	Characters []string `yaml:"characters,omitempty"`
 }
 
+// StyleGuide represents a writing style reference rule stored in wiki/style_guide.yaml.
+type StyleGuide struct {
+	ID         string `yaml:"id" json:"id"`
+	Title      string `yaml:"title" json:"title"`
+	Category   string `yaml:"category,omitempty" json:"category,omitempty"`
+	Enabled    bool   `yaml:"enabled" json:"enabled"`
+	SourceNote string `yaml:"source_note,omitempty" json:"source_note,omitempty"`
+	Content    string `yaml:"content" json:"content"`
+}
+
+// TabooRule represents a plot/style taboo to avoid, stored in wiki/taboos.yaml.
+type TabooRule struct {
+	ID          string `yaml:"id" json:"id"`
+	Title       string `yaml:"title" json:"title"`
+	Category    string `yaml:"category,omitempty" json:"category,omitempty"`
+	Severity    string `yaml:"severity,omitempty" json:"severity,omitempty"` // "high" | "warn"
+	Enabled     bool   `yaml:"enabled" json:"enabled"`
+	Description string `yaml:"description" json:"description"`
+	SourceNote  string `yaml:"source_note,omitempty" json:"source_note,omitempty"`
+}
+
 // Snapshot represents a per-chapter history copy stored under .cache/snapshots/.
 type Snapshot struct {
 	ID        string `json:"id"`

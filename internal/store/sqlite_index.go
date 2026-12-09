@@ -308,6 +308,22 @@ func (idx *SQLiteIndex) CharacterAppearanceCount(bookDir, characterID string) (i
 	return count, err
 }
 
+// DeleteDoc removes one document row and its FTS entry by doc_id.
+func (idx *SQLiteIndex) DeleteDoc(docID string) error {
+	tx, err := idx.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM docs WHERE doc_id = ?`, docID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM docs_fts WHERE doc_id = ?`, docID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // DeleteBook drops every indexed row that belongs to bookDir.
 func (idx *SQLiteIndex) DeleteBook(bookDir string) error {
 	stmts := []string{

@@ -33,9 +33,9 @@ func (a *App) updateInstallDialog() {
 				return "GoWrite " + staged.Version + " 已下载"
 			}
 			return "更新已下载"
-		}).Style(s.FontSize(16), s.FontWeight(s.Bold))
+		}).Style(a.uiHeading())
 		m.Text("安装会关闭当前窗口。更新完成后将重新打开 GoWrite。").Style(
-			s.FontSize(13), s.TextColor(a.colors.TextSecondary),
+			a.uiBody(), s.TextColor(a.colors.TextSecondary),
 		)
 		m.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
 			m.Button("稍后").OnClick(func() { a.UpdateConfirmOpen.Set(false) })
@@ -48,7 +48,7 @@ func (a *App) searchDialog() {
 	m.Dialog(a.SearchOpen, func(panel m.Element) {
 		panel.Style(a.dialogPanelStyle(640))
 		m.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-			m.Text("全局全文检索").Style(s.FontWeight(s.Bold), s.FontSize(15), s.Grow(1))
+			m.Text("全局全文检索").Style(a.uiHeading(), s.Grow(1))
 			m.Button("关闭").OnClick(func() { a.SearchOpen.Set(false) })
 		})
 		m.TextInput(a.SearchQuery).Placeholder("输入中文关键词，如：断铁剑、食指、林渊...").AutoFocus().OnChange(func() {
@@ -59,7 +59,7 @@ func (a *App) searchDialog() {
 			m.Dynamic(func() {
 				res := a.SearchResults.Get()
 				if len(res) == 0 {
-					m.Text("未找到匹配内容或等待输入关键词。").Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
+					m.Text("未找到匹配内容或等待输入关键词。").Style(a.uiCaption(), s.TextColor(a.colors.TextSecondary))
 					return
 				}
 				m.Column().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
@@ -99,7 +99,7 @@ func (a *App) historyDialog() {
 	m.Dialog(a.HistoryOpen, func(panel m.Element) {
 		panel.Style(a.dialogPanelStyle(780))
 		m.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-			m.Text(fmt.Sprintf("章节历史副本（仅修改时生成，保留上限 %d 次）", a.Cfg.MaxSnapshots)).Style(s.FontWeight(s.Bold), s.FontSize(15), s.Grow(1))
+			m.Text(fmt.Sprintf("章节历史副本（仅修改时生成，保留上限 %d 次）", a.Cfg.MaxSnapshots)).Style(a.uiHeading(), s.Grow(1))
 			m.Button("关闭").OnClick(func() { a.HistoryOpen.Set(false) })
 		})
 
@@ -154,7 +154,7 @@ func (a *App) historyDialog() {
 						spans = append(spans, m.Span{Text: seg.Text, Style: st})
 					}
 					m.ScrollView().Style(s.Grow(1), s.MaxHeight(260), s.Width(s.Fill)).Children(func() {
-						m.RichText(func() { m.Spans(spans) }).Style(s.FontSize(13), s.LineHeight(1.6))
+						m.RichText(func() { m.Spans(spans) }).Style(a.contentFontStyle(), s.LineHeight(1.6)).Selectable()
 					})
 					m.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
 						m.PrimaryButton("恢复到此副本").OnClick(func() { a.RestoreSnapshot(sid) })
@@ -342,7 +342,7 @@ func (a *App) exportDialog() {
 			m.Button("关闭").OnClick(func() { a.ExportOpen.Set(false) })
 		})
 		m.ScrollView().Style(s.Grow(1), s.MaxHeight(360), s.Width(s.Fill), s.Padding(10), s.Background(a.colors.BgBase), s.Radius(6)).Children(func() {
-			m.Text(a.ExportPreview).Style(s.FontSize(13), s.LineHeight(1.65))
+			m.Text(a.ExportPreview).Style(a.contentFontStyle(), s.LineHeight(1.65)).Selectable()
 		})
 		m.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
 			m.Button("导出为 .md 文件").OnClick(func() { a.SaveExportToFile(store.ExportMarkdown) })

@@ -3,6 +3,7 @@ package ai
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/gzp233/goWrite/internal/model"
@@ -15,6 +16,14 @@ type ContextBundle struct {
 	Pills         []string
 	PromptText    string
 	MentionedTags []string
+}
+
+// ContextExtras carries optional non-core book artifacts (timeline, style guides, taboos)
+// that can be explicitly referenced with @mentions or injected into specialized checks.
+type ContextExtras struct {
+	Timeline    []model.TimelineEvent
+	StyleGuides []model.StyleGuide
+	Taboos      []model.TabooRule
 }
 
 // AssembleContext builds structured context for currentChapter:
@@ -31,6 +40,20 @@ func AssembleContext(
 	foreshadows []model.Foreshadowing,
 	userPrompt string,
 ) ContextBundle {
+	return AssembleContextWithExtras(book, chapters, current, chars, worlds, foreshadows, userPrompt, ContextExtras{})
+}
+
+// AssembleContextWithExtras extends AssembleContext with timeline @mention resolution.
+func AssembleContextWithExtras(
+	book *model.Book,
+	chapters []*model.Chapter,
+	current *model.Chapter,
+	chars []*model.Character,
+	worlds []*model.WorldEntry,
+	foreshadows []model.Foreshadowing,
+	userPrompt string,
+	extras ContextExtras,
+) ContextBundle {
 	var pills []string
 	var sb strings.Builder
 
@@ -38,10 +61,14 @@ func AssembleContext(
 	for _, c := range chapters {
 		chapByID[c.ID] = c
 	}
-	orderMap := book.ChapterOrderMap()
+	orderMap := map[string]int{}
+	var prevIDs []string
+	if book != nil && current != nil {
+		orderMap = book.ChapterOrderMap()
+		prevIDs = book.PrecedingChapterIDs(current.ID, 3)
+	}
 
 	// 1. Preceding 3 chapter summaries
-	prevIDs := book.PrecedingChapterIDs(current.ID, 3)
 	if len(prevIDs) > 0 {
 		pills = append(pills, fmt.Sprintf("前%d章摘要", len(prevIDs)))
 		sb.WriteString("## 前文章节摘要\n")
@@ -53,28 +80,68 @@ func AssembleContext(
 		sb.WriteByte('\n')
 	}
 
-	// 2. Explicit @mentions
+	// 2. Explicit @mentions (regex tokens + exact entity names containing spaces/punctuation)
 	mentions := ExtractMentions(userPrompt)
-	mentionedSet := make(map[string]bool)
+	mentionedSet := make(map[string]bool, len(mentions))
 	for _, m := range mentions {
 		mentionedSet[m] = true
+	}
+	var knownNames []string
+	for _, c := range chars {
+		knownNames = append(knownNames, c.ID, c.Name)
+	}
+	for _, w := range worlds {
+		knownNames = append(knownNames, w.ID, w.Title)
+	}
+	for _, f := range foreshadows {
+		knownNames = append(knownNames, f.ID, f.Title)
+	}
+	for _, ch := range chapters {
+		knownNames = append(knownNames, ch.ID, ch.Title)
+		if seq := orderMap[ch.ID]; seq > 0 {
+			knownNames = append(knownNames, fmt.Sprintf("第%d章", seq))
+		}
+	}
+	for _, tl := range extras.Timeline {
+		knownNames = append(knownNames, tl.ID, tl.Anchor, tl.Event)
+	}
+	slices.SortFunc(knownNames, func(a, b string) int {
+		return len([]rune(b)) - len([]rune(a))
+	})
+	for _, name := range knownNames {
+		if name == "" || mentionedSet[name] {
+			continue
+		}
+		if containsMention(userPrompt, name) {
+			mentionedSet[name] = true
+			mentions = append(mentions, name)
+		}
 	}
 
 	// 3. Characters (linked to current chapter OR explicitly @mentioned), time-filtered <= current.ID
 	sb.WriteString("## 角色状态（严格按当前章及之前过滤）\n")
 	seenChar := make(map[string]bool)
-	for _, chID := range current.Characters {
-		seenChar[chID] = true
+	if current != nil {
+		for _, chID := range current.Characters {
+			seenChar[chID] = true
+		}
+	}
+	curID := ""
+	if current != nil {
+		curID = current.ID
 	}
 	for _, c := range chars {
 		if !seenChar[c.ID] && !mentionedSet[c.ID] && !mentionedSet[c.Name] {
 			continue
 		}
-		states := c.StatesUpTo(orderMap, current.ID)
-		pills = append(pills, fmt.Sprintf("@%s state_log≤%s", c.Name, current.ID))
+		states := c.StatesUpTo(orderMap, curID)
+		pills = append(pills, fmt.Sprintf("@%s state_log≤%s", c.Name, curID))
 		fmt.Fprintf(&sb, "### %s (%s) · %s\n", c.Name, c.ID, c.Realm)
 		if len(c.Weapons) > 0 {
 			fmt.Fprintf(&sb, "- 随身器物: %s\n", strings.Join(c.Weapons, "、"))
+		}
+		if c.Bio != "" && mentionedSet[c.Name] {
+			fmt.Fprintf(&sb, "- 角色小传: %s\n", c.Bio)
 		}
 		if len(states) > 0 {
 			sb.WriteString("- 截止本章状态节点:\n")
@@ -103,7 +170,7 @@ func AssembleContext(
 		sb.WriteByte('\n')
 	}
 
-	// 5. Explicit @mentioned chapters & world entries
+	// 5. Explicit @mentioned world entries, chapters & timeline events
 	for _, w := range worlds {
 		if mentionedSet[w.ID] || mentionedSet[w.Title] {
 			pills = append(pills, "@"+w.Title)
@@ -111,9 +178,27 @@ func AssembleContext(
 		}
 	}
 	for _, c := range chapters {
-		if c.ID != current.ID && (mentionedSet[c.ID] || mentionedSet[c.Title]) {
-			pills = append(pills, "@"+c.ID)
+		seqLabel := ""
+		if seq := orderMap[c.ID]; seq > 0 {
+			seqLabel = fmt.Sprintf("第%d章", seq)
+		}
+		if c.ID != curID && (mentionedSet[c.ID] || mentionedSet[c.Title] || (seqLabel != "" && mentionedSet[seqLabel])) {
+			pills = append(pills, "@"+c.Title)
 			fmt.Fprintf(&sb, "## 引用章节 [%s] %s\n摘要: %s\n\n", c.ID, c.Title, c.Summary)
+		}
+	}
+	for _, tl := range extras.Timeline {
+		if mentionedSet[tl.ID] || mentionedSet[tl.Anchor] || mentionedSet[tl.Event] {
+			label := tl.Anchor
+			if label == "" {
+				label = tl.Event
+			}
+			pills = append(pills, "@时间线:"+label)
+			fmt.Fprintf(&sb, "## 引用时间线 [%s]\n- 事件: %s\n- 关联章节: %s\n", tl.Anchor, tl.Event, tl.ChapterID)
+			if ch, ok := chapByID[tl.ChapterID]; ok && ch.Summary != "" {
+				fmt.Fprintf(&sb, "- 章节摘要: %s\n", ch.Summary)
+			}
+			sb.WriteByte('\n')
 		}
 	}
 
@@ -122,6 +207,37 @@ func AssembleContext(
 		PromptText:    sb.String(),
 		MentionedTags: mentions,
 	}
+}
+
+func containsMention(prompt, name string) bool {
+	if prompt == "" || name == "" {
+		return false
+	}
+	needle := "@" + name
+	idx := 0
+	for {
+		pos := strings.Index(prompt[idx:], needle)
+		if pos < 0 {
+			return false
+		}
+		end := idx + pos + len(needle)
+		if end == len(prompt) {
+			return true
+		}
+		next := prompt[end]
+		if next == ' ' || next == '\t' || next == '\n' || next == '\r' ||
+			strings.ContainsRune(",.;:!?()[]{}，。；：！？（）【】、", rune(firstRune(prompt[end:]))) {
+			return true
+		}
+		idx = end
+	}
+}
+
+func firstRune(s string) rune {
+	for _, r := range s {
+		return r
+	}
+	return 0
 }
 
 func ExtractMentions(prompt string) []string {
@@ -145,7 +261,12 @@ func BuildConflictCheckPrompt(bundle ContextBundle, ch *model.Chapter, selection
 		target = ch.Body
 		scope = "全章正文"
 	}
-	sys := "你是严谨的中文长篇小说编辑。仅依据给定的角色 state_log、伏笔规则与前文摘要检查设定/时间线/物品矛盾。若存在冲突，请明确指出依据章节并给出可直接替换的改写文本。"
+	sys := `你是严谨的中文长篇小说编辑。仅依据给定的角色 state_log、伏笔规则与前文摘要检查设定/时间线/物品矛盾。
+请严格按以下 Markdown 格式回复：
+### 问题清单
+- 【依据来源】问题描述（若无冲突写“- 无明显设定冲突”）
+### 优化改写
+（直接给出修改后的完整可用正文；若无需修改，也请输出原样正文或微调润色版）`
 	user := fmt.Sprintf(
 		"%s\n## 当前章节\n- ID: %s\n- 标题: %s\n- 时间锚点: %s\n\n## 待检查%s\n%s",
 		bundle.PromptText, ch.ID, ch.Title, ch.TimelineAnchor, scope, target,
@@ -159,7 +280,11 @@ func BuildConflictCheckPrompt(bundle ContextBundle, ch *model.Chapter, selection
 
 // BuildChapterSummaryPrompt builds the prompt for end-of-chapter summary & state change extraction.
 func BuildChapterSummaryPrompt(bundle ContextBundle, ch *model.Chapter) ChatRequest {
-	sys := "你是小说连载架构师。请为本章提炼 60 字以内剧情摘要，并列出本章中发生关键状态变化的角色条目（用于追加 state_log）。"
+	sys := `你是小说连载架构师。请为本章输出结构化的剧情摘要与角色状态变化，严格按以下 Markdown 格式：
+### 剧情摘要
+（用 60~120 字精炼概括本章核心冲突、行动与结果，支持适当重点加粗，不要包含状态日志列表）
+### 角色状态变化
+- 角色名：本章发生的关键境界、伤势、物品或立场变化（若无变化写“- 无”）`
 	user := fmt.Sprintf("%s\n## 本章正文 (%s %s)\n%s", bundle.PromptText, ch.ID, ch.Title, ch.Body)
 	return ChatRequest{
 		SystemPrompt: sys,

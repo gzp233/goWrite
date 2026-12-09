@@ -168,3 +168,75 @@ func TestAssembleContextRespectsChapterOrderAndMentions(t *testing.T) {
 		t.Fatalf("resolved foreshadowing should not be auto-injected unless mentioned")
 	}
 }
+
+func TestAssembleContextWithTimelineAndChapterMentions(t *testing.T) {
+	book := &model.Book{
+		ID: "b1",
+		Volumes: []model.Volume{
+			{ID: "v1", Name: "V1", ChapterIDs: []string{"ch_012", "ch_040"}},
+		},
+	}
+	chapters := []*model.Chapter{
+		{ID: "ch_012", Title: "第12章：破庙残剑", Summary: "破庙拾得断铁剑"},
+		{ID: "ch_040", Title: "第40章：断崖血战", Summary: "黑风崖激战"},
+	}
+	extras := ContextExtras{
+		Timeline: []model.TimelineEvent{
+			{ID: "tl_1", Anchor: "天元历三九一年冬", Event: "林渊于破庙拾得断铁剑", ChapterID: "ch_012"},
+		},
+	}
+	b := AssembleContextWithExtras(book, chapters, chapters[1], nil, nil, nil, "请对照 @天元历三九一年冬 和 @第12章：破庙残剑 检查细节", extras)
+	if !strings.Contains(b.PromptText, "引用时间线 [天元历三九一年冬]") {
+		t.Fatalf("expected timeline mention injected:\n%s", b.PromptText)
+	}
+	if !strings.Contains(b.PromptText, "破庙拾得断铁剑") {
+		t.Fatalf("expected mentioned chapter summary injected:\n%s", b.PromptText)
+	}
+}
+
+func TestSummaryAndReviewAndGenerationParsers(t *testing.T) {
+	sumRaw := "### 剧情摘要\n林渊在天元山顶遭遇探查，凭借**断铁剑**成功瞒天过海。\n### 角色状态变化\n- 林渊：成功隐匿修为并引起大法师怀疑\n- 陈长老：暗中转移"
+	sumRes := ParseChapterSummaryResult(sumRaw)
+	if !strings.Contains(sumRes.Summary, "断铁剑") || len(sumRes.StateChanges) != 2 || sumRes.StateChanges[0].CharacterName != "林渊" {
+		t.Fatalf("unexpected summary parse: %+v", sumRes)
+	}
+
+	revRaw := "### 问题清单\n- 【战力毒点】主角跨两阶秒杀反派缺乏铺垫。\n### 优化改写\n林渊借阵法余威才勉强击退强敌。"
+	issues, proposed := ParseReviewResponse(revRaw)
+	if len(issues) != 1 || issues[0].Evidence != "战力毒点" || proposed != "林渊借阵法余威才勉强击退强敌。" {
+		t.Fatalf("unexpected review parse: issues=%+v proposed=%q", issues, proposed)
+	}
+
+	charRaw := "```json\n{\"name\":\"苏玄\",\"realm\":\"元婴初期\",\"tags\":[\"反派\",\"大法师\"],\"weapons\":[\"窥灵镜\"],\"current_state\":\"起疑追踪\",\"bio\":\"天元宗护法长老\"}\n```"
+	charObj, err := ParseGeneratedCharacter(charRaw)
+	if err != nil || charObj.Name != "苏玄" || len(charObj.Weapons) != 1 {
+		t.Fatalf("unexpected generated character: %+v err=%v", charObj, err)
+	}
+
+	worldRaw := `{"title":"窥灵禁制","category":"法则禁器","content":"阻断神识探查的上古秘术。"}`
+	worldObj, err := ParseGeneratedWorldEntry(worldRaw)
+	if err != nil || worldObj.Title != "窥灵禁制" {
+		t.Fatalf("unexpected generated world entry: %+v err=%v", worldObj, err)
+	}
+
+	styleRaw := "```json\n[{\"title\":\"三段内出冲突\",\"category\":\"开篇节奏\",\"content\":\"前300字必须出现矛盾\"},{\"title\":\"动作代替总结\",\"category\":\"画面感\",\"content\":\"少写愤怒，写攥紧指节\"}]\n```"
+	styles, err := ParseExtractedStyleGuides(styleRaw)
+	if err != nil || len(styles) != 2 || !styles[0].Enabled {
+		t.Fatalf("unexpected extracted style guides: %+v err=%v", styles, err)
+	}
+
+	tabooRaw := `[{"title":"无脑反派送经验","category":"人设毒点","severity":"high","description":"反派智商不能集体下线"}]`
+	taboos, err := ParseExtractedTabooRules(tabooRaw)
+	if err != nil || len(taboos) != 1 || taboos[0].Severity != "high" {
+		t.Fatalf("unexpected extracted taboos: %+v err=%v", taboos, err)
+	}
+
+	reqTaboo := BuildTabooCheckPrompt(ContextBundle{}, &model.Chapter{ID: "c1", Title: "T", Body: "正文"}, "", taboos)
+	if !strings.Contains(reqTaboo.Messages[0].Content, "无脑反派送经验") {
+		t.Fatalf("expected enabled taboo injected into prompt")
+	}
+	reqStyle := BuildStyleCheckPrompt(ContextBundle{}, &model.Chapter{ID: "c1", Title: "T", Body: "正文"}, "", styles)
+	if !strings.Contains(reqStyle.Messages[0].Content, "三段内出冲突") {
+		t.Fatalf("expected enabled style guide injected into prompt")
+	}
+}

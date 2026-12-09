@@ -17,6 +17,7 @@ func (a *App) standaloneShell(title, subtitle string, action func(), body func()
 		s.Grow(1),
 		s.MinHeight(0),
 		s.Width(s.Fill),
+		s.Height(s.Fill),
 		s.Background(a.colors.BgCard),
 		s.BorderWidth(1),
 		s.BorderColor(a.colors.BorderSubtle),
@@ -26,12 +27,13 @@ func (a *App) standaloneShell(title, subtitle string, action func(), body func()
 			s.Width(s.Fill),
 			s.Padding(16, 22),
 			s.Align(s.Center),
+			s.Gap(10),
 			s.BorderWidth(0, 0, 1, 0),
 			s.BorderColor(a.colors.BorderSubtle),
 		).Children(func() {
-			m.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
-				m.Text(title).Style(s.FontSize(18), s.FontWeight(s.Bold))
-				m.Text(subtitle).Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
+			m.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+				m.Text(title).Style(a.uiTitle())
+				m.Text(subtitle).Style(a.uiCaption(), s.TextColor(a.colors.TextSecondary))
 			})
 			if action != nil {
 				action()
@@ -39,6 +41,47 @@ func (a *App) standaloneShell(title, subtitle string, action func(), body func()
 		})
 		m.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Padding(20, 22)).Children(func() {
 			m.Column().Style(s.Width(s.Fill), s.MaxWidth(960), s.MarginX(s.AutoMargin), s.Gap(12)).Children(body)
+		})
+	})
+}
+
+func (a *App) masterDetailShell(title, subtitle string, action, listPane, detailPane func()) {
+	m.Column().Style(
+		s.Grow(1),
+		s.MinHeight(0),
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Background(a.colors.BgCard),
+		s.BorderWidth(1),
+		s.BorderColor(a.colors.BorderSubtle),
+		s.Radius(theme.RadiusPaper),
+	).Children(func() {
+		m.Row().Style(
+			s.Width(s.Fill),
+			s.Padding(16, 22),
+			s.Align(s.Center),
+			s.Gap(10),
+			s.BorderWidth(0, 0, 1, 0),
+			s.BorderColor(a.colors.BorderSubtle),
+		).Children(func() {
+			m.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+				m.Text(title).Style(a.uiTitle())
+				m.Text(subtitle).Style(a.uiCaption(), s.TextColor(a.colors.TextSecondary))
+			})
+			if action != nil {
+				action()
+			}
+		})
+		m.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Padding(14, 18)).Children(func() {
+			m.Split(a.DetailSplitWidth, func() {
+				m.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.MinHeight(0), s.Padding(0, 8, 0, 0)).Children(listPane)
+			}, func() {
+				m.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.MinHeight(0), s.Padding(0, 0, 0, 12)).Children(detailPane)
+			}).
+				Gap(theme.CardGap).
+				Limits(m.SplitLimits{FirstMin: 220, FirstMax: 420, SecondMin: 340}).
+				Reset(300).
+				Style(s.Width(s.Fill), s.Height(s.Fill))
 		})
 	})
 }
@@ -55,17 +98,14 @@ func (a *App) booksView() {
 			})
 		},
 		func() {
-			// Empty workspace: deleting the last novel leaves this state instead
-			// of resurrecting the bundled sample book.
 			m.Show(func() bool { return !a.HasBooks.Get() }, func() {
 				m.Column().Style(a.cardStyle(), s.Background(a.colors.BgBase), s.Gap(8)).Children(func() {
-					m.Text("工作区还没有小说").Style(s.FontWeight(s.Bold), s.FontSize(15))
+					m.Text("工作区还没有小说").Style(a.uiHeading())
 					m.Text("点击右上角「＋ 新建小说」开始创作。也可以把已有的 Markdown 书目录放进工作区，重启后会自动识别。").Style(
-						s.FontSize(13), s.TextColor(a.colors.TextSecondary),
+						a.uiBody(), s.TextColor(a.colors.TextSecondary),
 					)
 				})
 			})
-			// Existing novels list shown directly at the top
 			m.Dynamic(func() {
 				curDir := a.CurrentBookDir.Get()
 				m.Column().Style(s.Gap(10), s.Width(s.Fill)).Children(func() {
@@ -81,18 +121,18 @@ func (a *App) booksView() {
 							s.When(isCur, s.BorderColor(a.colors.AccentPrimary)),
 						).Children(func() {
 							m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-								m.Text(bRef.Title).Style(s.FontWeight(s.Bold), s.FontSize(16), s.Grow(1))
+								m.Text(bRef.Title).Style(a.uiHeading(), s.Grow(1)).Selectable()
 								if isCur {
 									m.Badge("当前打开")
 								}
 								m.Badge(fmt.Sprintf("%d 卷 · %d 章", len(bRef.Volumes), chapterCount))
 							})
 							if bRef.Description != "" {
-								m.Text(bRef.Description).Style(s.FontSize(13), s.TextColor(a.colors.TextSecondary))
+								m.Text(bRef.Description).Style(a.uiBody(), s.TextColor(a.colors.TextSecondary)).Selectable()
 							}
 							m.Text(fmt.Sprintf("总字数：%d 字 · 日更目标：%d 字 · 目录：%s", totalWords, bRef.DailyGoal, bRef.DirName)).Style(
-								s.FontSize(12), s.TextColor(a.colors.TextSecondary),
-							)
+								a.uiCaption(), s.TextColor(a.colors.TextSecondary),
+							).Selectable()
 							if isCur {
 								m.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
 									m.TextInput(a.NewVolumeInput).Placeholder("新分卷名称（如：第二卷：北境风云）").Style(s.Grow(1))
@@ -122,279 +162,102 @@ func (a *App) booksView() {
 	)
 }
 
-func (a *App) charactersView() {
-	a.standaloneShell(
-		"角色档案与按章状态日志",
-		"回头修改早期章节时，系统仅读取当前章节及之前的状态节点，避免未来剧情剧透误报",
-		func() {
-			m.Button("＋ 新增角色").OnClick(func() {
-				book := a.currentBook()
-				ch := a.currentChapter()
-				if book == nil {
-					return
-				}
-				chars := slices.Clone(a.Characters.Peek())
-				id := "char_" + shortID()
-				seq := len(book.OrderedChapterIDs())
-				chID := ""
-				if ch != nil {
-					chID = ch.ID
-				}
-				c := &model.Character{
-					ID:           id,
-					FileName:     id + ".md",
-					Name:         fmt.Sprintf("新角色 %d", len(chars)+1),
-					Tags:         []string{"配角"},
-					Realm:        "待定",
-					CurrentState: "初登场",
-					StateLog:     []model.StateLogEntry{{ChapterID: chID, ChapterSeq: seq, Label: "首次出场状态"}},
-				}
-				_ = a.Repo.SaveCharacter(book.DirName, c)
-				chars = append(chars, c)
-				a.Characters.Set(chars)
-				a.toast("已创建角色 " + c.Name)
-			})
-		},
-		func() {
-			m.Dynamic(func() {
-				book := a.currentBook()
-				ch := a.currentChapter()
-				order := map[string]int{}
-				curOrd := 0
-				if book != nil && ch != nil {
-					order = book.ChapterOrderMap()
-					curOrd = order[ch.ID]
-				}
-				m.Column().Style(s.Gap(12), s.Width(s.Fill)).Children(func() {
-					for _, char := range a.Characters.Get() {
-						charRef := char
-						newState := m.NewSignal("")
-						m.Column().Style(a.cardStyle(), s.Background(a.colors.BgBase)).Children(func() {
-							m.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-								m.Text(fmt.Sprintf("%s（%s）", charRef.Name, charRef.ID)).Style(s.FontWeight(s.Bold), s.FontSize(15), s.Grow(1))
-								m.Badge(charRef.Realm)
-							})
-							if len(charRef.Weapons) > 0 {
-								m.Text("随身器物："+strings.Join(charRef.Weapons, "、")).Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
-							}
-							for _, st := range charRef.StateLog {
-								isFuture := curOrd > 0 && order[st.ChapterID] > curOrd
-								suffix := ""
-								if isFuture {
-									suffix = "（当前章节之后，已自动屏蔽）"
-								}
-								m.Text(fmt.Sprintf("• %s：%s%s", a.chapterDisplayNum(st.ChapterID), st.Label, suffix)).Style(
-									s.FontSize(13),
-									s.When(isFuture, s.TextColor(a.colors.TextSecondary)),
-								)
-							}
-							m.Row().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-								m.TextInput(newState).Placeholder("记录当前章节的新状态...").Style(s.Grow(1))
-								m.Button("＋ 追加状态记录").OnClick(func() {
-									lbl := strings.TrimSpace(newState.Peek())
-									if lbl == "" || book == nil || ch == nil {
-										return
-									}
-									charRef.StateLog = append(charRef.StateLog, model.StateLogEntry{
-										ChapterID:  ch.ID,
-										ChapterSeq: order[ch.ID],
-										Label:      lbl,
-									})
-									charRef.CurrentState = lbl
-									_ = a.Repo.SaveCharacter(book.DirName, charRef)
-									a.Characters.Set(slices.Clone(a.Characters.Peek()))
-									newState.Set("")
-									a.toast("已更新角色「" + charRef.Name + "」的状态记录")
-								})
-							})
-						})
-					}
-				})
-			})
-		},
-	)
+func (a *App) selectOutlineChapter(id string) {
+	a.SelectedOutlineChapterID.Set(id)
+	a.OutlineEditingSummary.Set(false)
+	for _, ch := range a.Chapters.Peek() {
+		if ch.ID == id {
+			a.OutlineSummaryDraft.Set(ch.Summary)
+			return
+		}
+	}
+	a.OutlineSummaryDraft.Set("")
 }
 
-func (a *App) worldView() {
-	a.standaloneShell(
-		"世界观与体系设定",
-		"支持在提问时通过 @设定名 显式注入上下文",
-		func() {
-			m.Button("＋ 新增词条").OnClick(func() {
-				book := a.currentBook()
-				if book == nil {
-					return
-				}
-				list := slices.Clone(a.WorldEntries.Peek())
-				id := "world_" + shortID()
-				w := &model.WorldEntry{
-					ID:       id,
-					FileName: id + ".md",
-					Category: "补充设定",
-					Title:    fmt.Sprintf("新设定词条 %d", len(list)+1),
-					Content:  "请补充具体世界观规则与边界。",
-				}
-				_ = a.Repo.SaveWorldEntry(book.DirName, w)
-				list = append(list, w)
-				a.WorldEntries.Set(list)
-			})
-		},
-		func() {
-			m.Dynamic(func() {
-				m.Column().Style(s.Gap(12), s.Width(s.Fill)).Children(func() {
-					for _, w := range a.WorldEntries.Get() {
-						m.Column().Style(a.cardStyle(), s.Background(a.colors.BgBase)).Children(func() {
-							m.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-								m.Text(w.Title).Style(s.FontWeight(s.Bold), s.FontSize(15), s.Grow(1))
-								m.Badge(w.Category)
-							})
-							m.Text(w.Content).Style(s.FontSize(13), s.TextColor(a.colors.TextSecondary))
-						})
-					}
-				})
-			})
-		},
-	)
-}
-
-func (a *App) foreshadowingView() {
-	a.standaloneShell(
-		"伏笔追踪表",
-		"追踪已埋下、推进中、已回收与已废弃的剧情伏笔，未回收规则会自动注入校验上下文",
-		func() {
-			m.Row().Style(s.Gap(8)).Children(func() {
-				m.Select(a.FSFilter, foreshadowFilterOptions()).Label("状态筛选")
-				m.Button("＋ 新增伏笔").OnClick(func() {
-					book := a.currentBook()
-					ch := a.currentChapter()
-					if book == nil {
-						return
-					}
-					list := slices.Clone(a.Foreshadows.Peek())
-					chID := "ch_001"
-					if ch != nil {
-						chID = ch.ID
-					}
-					id := "fs_" + shortID()
-					list = append(list, model.Foreshadowing{
-						ID:              id,
-						Title:           "新埋设伏笔 " + id,
-						Status:          model.ForeshadowPlanted,
-						PlantedChapter:  chID,
-						RelatedChapters: []string{chID},
-						Rule:            "待补充伏笔硬性规则",
-					})
-					_ = a.Repo.SaveForeshadowing(book.DirName, list)
-					a.Foreshadows.Set(list)
-				})
-			})
-		},
-		func() {
-			m.Dynamic(func() {
-				filterCode := labelToForeshadowStatus(a.FSFilter.Get())
-				book := a.currentBook()
-				m.Column().Style(s.Gap(10), s.Width(s.Fill)).Children(func() {
-					for i, fs := range a.Foreshadows.Get() {
-						if filterCode != "all" && string(fs.Status) != filterCode {
-							continue
-						}
-						idx := i
-						statusSig := m.NewSignal(foreshadowStatusToLabel(string(fs.Status)))
-						m.Column().Style(a.cardStyle(), s.Background(a.colors.BgBase)).Children(func() {
-							m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-								m.Text(fmt.Sprintf("%s · %s", fs.ID, fs.Title)).Style(s.FontWeight(s.Bold), s.Grow(1))
-								m.Select(statusSig, foreshadowStatusOptions()).Label("状态").OnChange(func() {
-									if book == nil {
-										return
-									}
-									list := slices.Clone(a.Foreshadows.Peek())
-									list[idx].Status = model.ForeshadowingStatus(labelToForeshadowStatus(statusSig.Peek()))
-									_ = a.Repo.SaveForeshadowing(book.DirName, list)
-									a.Foreshadows.Set(list)
-								})
-							})
-							relatedLabels := make([]string, len(fs.RelatedChapters))
-							for ri, rid := range fs.RelatedChapters {
-								relatedLabels[ri] = a.chapterDisplayNum(rid)
-							}
-							m.Text("规则：" + fs.Rule).Style(s.FontSize(13))
-							m.Text(fmt.Sprintf("埋设章节：%s · 关联章节：%s", a.chapterDisplayNum(fs.PlantedChapter), strings.Join(relatedLabels, "、"))).Style(s.FontSize(11), s.TextColor(a.colors.TextSecondary))
-						})
-					}
-				})
-			})
-		},
-	)
-}
-
-func (a *App) timelineView() {
-	a.standaloneShell(
-		"时间线事件表",
-		"按时间锚点串联关键剧情事件，点击即可跳转对应章节正文",
-		func() {
-			m.Button("＋ 新增时间节点").OnClick(func() {
-				book := a.currentBook()
-				ch := a.currentChapter()
-				if book == nil || ch == nil {
-					return
-				}
-				list := slices.Clone(a.Timeline.Peek())
-				list = append(list, model.TimelineEvent{
-					ID:        fmt.Sprintf("tl_%d", len(list)+1),
-					Anchor:    ch.TimelineAnchor,
-					Event:     ch.Title + " 关键节点",
-					ChapterID: ch.ID,
-				})
-				_ = a.Repo.SaveTimeline(book.DirName, list)
-				a.Timeline.Set(list)
-			})
-		},
-		func() {
-			m.Dynamic(func() {
-				m.Column().Style(s.Gap(10), s.Width(s.Fill)).Children(func() {
-					for _, ev := range a.Timeline.Get() {
-						evCopy := ev
-						m.Row().Style(a.cardStyle(), s.Background(a.colors.BgBase), s.Align(s.Center)).Children(func() {
-							m.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
-								m.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-									m.Badge(evCopy.Anchor)
-									m.Text(evCopy.Event).Style(s.FontWeight(s.Semibold))
-								})
-								m.Text("关联章节："+a.chapterDisplayNum(evCopy.ChapterID)).Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
-							})
-							m.Button("跳转正文 →").OnClick(func() {
-								a.selectChapter(evCopy.ChapterID, true)
-								a.ActiveView.Set(ViewEditor)
-							})
-						})
-					}
-				})
-			})
-		},
-	)
+func (a *App) SaveOutlineChapterSummary() {
+	book := a.currentBook()
+	id := a.SelectedOutlineChapterID.Peek()
+	if book == nil || id == "" {
+		return
+	}
+	var target *model.Chapter
+	for _, ch := range a.Chapters.Peek() {
+		if ch.ID == id {
+			target = ch
+			break
+		}
+	}
+	if target == nil {
+		return
+	}
+	summary := strings.TrimSpace(a.OutlineSummaryDraft.Peek())
+	target.Summary = summary
+	if err := a.Repo.SaveChapter(book.DirName, target); err != nil {
+		a.toast("保存章节大纲失败: " + err.Error())
+		return
+	}
+	if a.ActiveChapterID.Peek() == target.ID {
+		a.ChapterSummary.Set(summary)
+		a.editorRevision = target.DiskRevision
+	}
+	a.Chapters.Set(slices.Clone(a.Chapters.Peek()))
+	a.reindexBook(book.DirName)
+	a.OutlineEditingSummary.Set(false)
+	a.toast("已保存「" + target.Title + "」的大纲摘要")
 }
 
 func (a *App) outlineView() {
-	a.standaloneShell(
+	a.masterDetailShell(
 		"卷章大纲与顺序编排",
-		"在左侧卷章目录右键章节可移动位置，调序不会改写章节稳定编号与文件名",
-		nil,
+		"左侧按分卷树状浏览章节，右侧展示 Markdown 格式化大纲详情；在「卷章目录」右键可调整章节顺序",
+		func() {
+			m.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+				m.Button("全部展开").OnClick(func() { a.setAllVolumesCollapsed(false) })
+				m.Button("全部折叠").OnClick(func() { a.setAllVolumesCollapsed(true) })
+				m.Button("＋ 新建章节").OnClick(func() { a.AddNewChapter() })
+			})
+		},
 		func() {
 			m.Dynamic(func() {
 				book := a.currentBook()
 				if book == nil {
 					return
 				}
-				chapByID := make(map[string]*model.Chapter)
+				chapByID := make(map[string]*model.Chapter, len(a.Chapters.Get()))
 				for _, ch := range a.Chapters.Get() {
 					chapByID[ch.ID] = ch
 				}
-				m.Column().Style(s.Gap(14), s.Width(s.Fill)).Children(func() {
+				selID := a.SelectedOutlineChapterID.Get()
+				if selID == "" {
+					selID = a.ActiveChapterID.Get()
+				}
+
+				m.Column().Style(s.Gap(6), s.Width(s.Fill)).Children(func() {
 					seq := 0
 					for _, vol := range book.Volumes {
 						volCopy := vol
-						m.Column().Style(a.cardStyle(), s.Background(a.colors.BgBase)).Children(func() {
-							m.Text(fmt.Sprintf("%s（%d 章）", volCopy.Name, len(volCopy.ChapterIDs))).Style(s.FontWeight(s.Bold), s.FontSize(15))
+						collapsed := a.isVolumeCollapsed(volCopy.ID)
+						arrow := "▾"
+						if collapsed {
+							arrow = "▸"
+						}
+						m.Button(fmt.Sprintf("%s %s（%d 章）", arrow, volCopy.Name, len(volCopy.ChapterIDs))).OnClick(func() {
+							a.toggleVolumeCollapsed(volCopy.ID)
+						}).Style(
+							s.Width(s.Fill),
+							s.Justify(s.Start),
+							s.Padding(6, 8),
+							s.Radius(6),
+							s.SingleLine(true),
+							s.Background(a.colors.BgBase),
+							a.uiCaption(),
+							s.FontWeight(s.Bold),
+						)
+						if collapsed {
+							seq += len(volCopy.ChapterIDs)
+							continue
+						}
+						m.Column().Style(s.Gap(3), s.Width(s.Fill), s.Padding(0, 0, 4, 12)).Children(func() {
 							for _, cid := range volCopy.ChapterIDs {
 								ch := chapByID[cid]
 								if ch == nil {
@@ -402,28 +265,115 @@ func (a *App) outlineView() {
 								}
 								seq++
 								chRef := ch
-								m.Row().Style(
+								active := chRef.ID == selID
+								m.Button("").OnClick(func() {
+									a.selectOutlineChapter(chRef.ID)
+								}).Style(
 									s.Width(s.Fill),
-									s.Padding(10, 12),
+									s.Justify(s.Start),
+									s.Padding(7, 10),
 									s.Radius(6),
-									s.Background(a.colors.BgCard),
+									s.Overflow(s.Clip),
+									s.Background(a.colors.BgBase),
 									s.BorderWidth(1),
 									s.BorderColor(a.colors.BorderSubtle),
-									s.Align(s.Center),
-									s.Gap(8),
+									s.When(active, s.BorderColor(a.colors.AccentPrimary), s.Background(a.colors.HighlightBg)),
 								).Children(func() {
-									m.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
-										m.Text(fmt.Sprintf("%d. %s · %s", seq, chRef.Title, chapterStatusToLabel(string(chRef.Status)))).Style(s.FontWeight(s.Semibold))
-										m.Text(chRef.Summary).Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
-									})
-									m.Button("编辑").OnClick(func() {
-										a.selectChapter(chRef.ID, true)
-										a.ActiveView.Set(ViewEditor)
+									m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+										m.Text(fmt.Sprintf("%d. %s", seq, chRef.Title)).Style(
+											a.contentFontStyle(), s.FontWeight(s.Semibold), s.Grow(1), s.MinWidth(0), s.SingleLine(true),
+										)
+										m.Badge(chapterStatusToLabel(string(chRef.Status))).Style(s.NoShrink(true))
 									})
 								})
 							}
 						})
 					}
+				})
+			})
+		},
+		func() {
+			m.Dynamic(func() {
+				selID := a.SelectedOutlineChapterID.Get()
+				if selID == "" {
+					selID = a.ActiveChapterID.Get()
+				}
+				var chRef *model.Chapter
+				for _, ch := range a.Chapters.Get() {
+					if ch.ID == selID {
+						chRef = ch
+						break
+					}
+				}
+				if chRef == nil {
+					m.Column().Style(a.cardStyle(), s.Background(a.colors.BgBase)).Children(func() {
+						m.Text("请在左侧分卷树中选择一个章节查看大纲详情。").Style(a.uiBody(), s.TextColor(a.colors.TextSecondary))
+					})
+					return
+				}
+
+				charNameByID := make(map[string]string, len(a.Characters.Get()))
+				for _, c := range a.Characters.Get() {
+					charNameByID[c.ID] = c.Name
+				}
+
+				m.Column().Style(a.cardStyle(), s.Background(a.colors.BgBase)).Children(func() {
+					// Chapter title row with right-aligned Edit button immediately to the right of title
+					m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+						m.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).Children(func() {
+							m.Text(fmt.Sprintf("%s · %s", a.chapterDisplayNum(chRef.ID), chRef.Title)).Style(a.uiTitle(), s.MinWidth(0)).Selectable()
+							m.Badge(chapterStatusToLabel(string(chRef.Status))).Style(s.NoShrink(true))
+						})
+						m.Row().Style(s.Gap(6), s.NoShrink(true), s.Align(s.Center)).Children(func() {
+							m.Button("复制大纲").OnClick(func() {
+								a.copyToClipboard(fmt.Sprintf("%s %s\n\n%s", a.chapterDisplayNum(chRef.ID), chRef.Title, chRef.Summary), "章节大纲")
+							}).Style(a.uiSmall())
+							m.Button(func() string {
+								if a.OutlineEditingSummary.Get() {
+									return "取消编辑"
+								}
+								return "编辑大纲"
+							}).OnClick(func() {
+								if !a.OutlineEditingSummary.Peek() {
+									a.OutlineSummaryDraft.Set(chRef.Summary)
+									a.OutlineEditingSummary.Set(true)
+								} else {
+									a.OutlineEditingSummary.Set(false)
+								}
+							}).Style(a.uiSmall())
+							m.PrimaryButton("编辑正文 →").OnClick(func() {
+								a.selectChapter(chRef.ID, true)
+								a.ActiveView.Set(ViewEditor)
+							})
+						})
+					})
+
+					m.Row().Style(s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
+						m.Badge(fmt.Sprintf("字数 %d", chRef.WordCount))
+						if chRef.TimelineAnchor != "" {
+							m.Badge("时间锚点：" + chRef.TimelineAnchor)
+						}
+						for _, cid := range chRef.Characters {
+							if name := charNameByID[cid]; name != "" {
+								m.Badge("角色：" + name)
+							}
+						}
+					})
+
+					m.Column().Style(s.Width(s.Fill), s.Padding(12), s.Gap(8), s.Radius(6), s.Background(a.colors.BgCard), s.BorderWidth(1), s.BorderColor(a.colors.BorderSubtle)).Children(func() {
+						m.Text("本章大纲 / 剧情摘要").Style(a.uiCaption(), s.FontWeight(s.Bold), s.TextColor(a.colors.TextSecondary))
+						if a.OutlineEditingSummary.Get() {
+							m.TextArea(a.OutlineSummaryDraft).
+								Placeholder("输入本章大纲与剧情要点（支持 Markdown）...").
+								Lines(4, 100).
+								Style(s.Width(s.Fill), s.MinHeight(120), a.contentFontStyle())
+							m.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
+								m.PrimaryButton("保存大纲").OnClick(func() { a.SaveOutlineChapterSummary() })
+							})
+						} else {
+							a.markdownViewer(func() string { return chRef.Summary }, "本章暂无大纲摘要，可点击右上角「编辑大纲」填写，或在正文页使用「✨ 生成摘要与状态」。")
+						}
+					})
 				})
 			})
 		},
@@ -434,7 +384,7 @@ func (a *App) outlineView() {
 func (a *App) settingsView() {
 	settingRow := func(label string, control func()) {
 		m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
-			m.Text(label).Style(s.Width(170), s.NoShrink(true), s.FontSize(13))
+			m.Text(label).Style(s.Width(170), s.NoShrink(true), a.uiBody())
 			control()
 		})
 	}
@@ -451,7 +401,7 @@ func (a *App) settingsView() {
 		func() {
 			// Section 1: Workspace & Save Behavior
 			m.Column().Style(a.cardStyle(), s.Background(a.colors.BgBase)).Children(func() {
-				m.Text("工作区与保存策略").Style(s.FontWeight(s.Bold), s.FontSize(15))
+				m.Text("工作区与保存策略").Style(a.uiHeading())
 				settingRow("本地工作区目录", func() {
 					m.TextInput(a.SettingWorkspace).Style(s.Grow(1))
 				})
@@ -477,7 +427,7 @@ func (a *App) settingsView() {
 
 			// Section 2: AI Providers
 			m.Column().Style(a.cardStyle(), s.Background(a.colors.BgBase)).Children(func() {
-				m.Text("AI 引擎配置").Style(s.FontWeight(s.Bold), s.FontSize(15))
+				m.Text("AI 引擎配置").Style(a.uiHeading())
 				settingRow("默认 AI 引擎", func() {
 					m.Select(a.SettingAIProvider, providerOptions()).Label("默认 AI 引擎").Style(s.Width(200))
 				})
@@ -500,7 +450,7 @@ func (a *App) settingsView() {
 
 			// Section 3: OSS / S3 / R2 Cloud Sync
 			m.Column().Style(a.cardStyle(), s.Background(a.colors.BgBase)).Children(func() {
-				m.Text("云端增量同步（OSS / S3 / R2）").Style(s.FontWeight(s.Bold), s.FontSize(15))
+				m.Text("云端增量同步（OSS / S3 / R2）").Style(a.uiHeading())
 				settingRow("服务端点 (Endpoint)", func() {
 					m.TextInput(a.SettingOSSEndpoint).Placeholder("域名或 HTTPS 地址").Style(s.Grow(1))
 				})
@@ -523,13 +473,13 @@ func (a *App) settingsView() {
 
 			// Section 4: Updater
 			m.Column().Style(a.cardStyle(), s.Background(a.colors.BgBase)).Children(func() {
-				m.Text("软件检查与自动更新（GitHub Releases）").Style(s.FontWeight(s.Bold), s.FontSize(15))
+				m.Text("软件检查与自动更新（GitHub Releases）").Style(a.uiHeading())
 				settingRow("GitHub 仓库", func() {
 					m.TextInput(a.SettingUpdateRepo).Placeholder("gzp233/goWrite").Style(s.Grow(1))
 				})
 				m.Checkbox(a.SettingAutoUpdate, "启动时自动检查 GitHub Releases 更新")
 				m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-					m.Text(a.UpdateStatus).Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary), s.Grow(1))
+					m.Text(a.UpdateStatus).Style(a.uiCaption(), s.TextColor(a.colors.TextSecondary), s.Grow(1)).Selectable()
 					m.Button("检查更新").Disabled(a.UpdateBusy.Get).OnClick(func() { a.CheckForUpdates(false) })
 					m.Show(func() bool { return a.LatestRelease.Get() != nil }, func() {
 						m.PrimaryButton(func() string {
@@ -541,10 +491,10 @@ func (a *App) settingsView() {
 					})
 				})
 				m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-					m.Text("导出脱敏配置模板（不含 API Key 与存储密钥）").Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary), s.Grow(1))
+					m.Text("导出脱敏配置模板（不含 API Key 与存储密钥）").Style(a.uiCaption(), s.TextColor(a.colors.TextSecondary), s.Grow(1))
 					m.Button("导出配置模板").OnClick(func() { a.ExportConfigTemplate() })
 				})
-				m.Text("当前配置文件存储位置："+a.CfgPath).Style(s.FontSize(11), s.TextColor(a.colors.TextSecondary))
+				m.Text("当前配置文件存储位置："+a.CfgPath).Style(a.uiSmall(), s.TextColor(a.colors.TextSecondary)).Selectable()
 			})
 		},
 	)

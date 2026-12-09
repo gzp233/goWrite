@@ -604,3 +604,299 @@ func TestUpdateInstallWaitsForUnsavedDraft(t *testing.T) {
 		t.Fatal("install should start after the draft is saved")
 	}
 }
+
+func TestMentionDetectionFilterAndBlueHighlightRanges(t *testing.T) {
+	cands := []MentionCandidate{
+		{Kind: "character", KindLabel: "角色", Name: "林渊", Subtitle: "筑基期"},
+		{Kind: "world", KindLabel: "设定", Name: "天元魔力与神识探查", Subtitle: "修炼体系"},
+		{Kind: "timeline", KindLabel: "时间线", Name: "天元历三九一年冬", Subtitle: "拾得断铁剑"},
+		{Kind: "chapter", KindLabel: "章节", Name: "第12章：破庙残剑", Subtitle: "第1章"},
+	}
+
+	prompt := "结合 @天元 看看"
+	// Caret right after "@天元" (rune index 7: 结合 _@天元 -> 0结,1合,2 ,3@,4天,5元 -> caret=6)
+	at, q, ok := detectActiveMention(prompt, 6)
+	if !ok || at != 3 || q != "天元" {
+		t.Fatalf("expected active mention at=3 q=天元, got ok=%v at=%d q=%q", ok, at, q)
+	}
+	filtered := filterMentionCandidates(cands, q, 8)
+	if len(filtered) != 2 {
+		t.Fatalf("expected 2 candidates matching 天元, got %+v", filtered)
+	}
+
+	confirmed := "请检查 @林渊 在 @天元历三九一年冬 与 @未匹配名字 的状态"
+	app, _ := newHeadlessApp(t)
+	ranges := computeMentionRanges(confirmed, cands, app.colors.MentionFg, app.colors.MentionBg)
+	if len(ranges) != 2 {
+		t.Fatalf("expected 2 blue highlight ranges for matched mentions only, got %+v", ranges)
+	}
+	runes := []rune(confirmed)
+	if got := string(runes[ranges[0].Start:ranges[0].End]); got != "@林渊" {
+		t.Fatalf("first range = %q, want @林渊", got)
+	}
+	if got := string(runes[ranges[1].Start:ranges[1].End]); got != "@天元历三九一年冬" {
+		t.Fatalf("second range = %q, want @天元历三九一年冬", got)
+	}
+}
+
+func TestMasterDetailCRUDTemplatesAndAllViewsHeadlessRender(t *testing.T) {
+	app, _ := newHeadlessApp(t)
+
+	// 1. Character create, edit, state_log append/delete, delete
+	beforeChars := len(app.Characters.Peek())
+	app.CreateCharacter()
+	if len(app.Characters.Peek()) != beforeChars+1 {
+		t.Fatalf("expected character created")
+	}
+	app.CharFormName.Set("苏玄测试")
+	app.CharFormRealm.Set("元婴")
+	app.CharFormBio.Set("测试小传")
+	app.SaveSelectedCharacter()
+	if app.selectedCharacter().Name != "苏玄测试" {
+		t.Fatalf("expected updated character name")
+	}
+	app.CharNewStateText.Set("新状态节点")
+	app.AppendSelectedCharStateLog()
+	if len(app.selectedCharacter().StateLog) < 2 {
+		t.Fatalf("expected appended state log entry")
+	}
+	app.DeleteSelectedCharStateLog(0)
+	app.DeleteSelectedCharacter()
+	if len(app.Characters.Peek()) != beforeChars {
+		t.Fatalf("expected character deleted")
+	}
+
+	// 2. WorldEntry create, edit, delete
+	beforeWorlds := len(app.WorldEntries.Peek())
+	app.CreateWorldEntry()
+	app.WorldFormTitle.Set("测试法宝")
+	app.WorldFormCategory.Set("器物")
+	app.WorldFormContent.Set("法宝设定")
+	app.SaveSelectedWorldEntry()
+	if app.selectedWorldEntry().Title != "测试法宝" {
+		t.Fatalf("expected updated world entry")
+	}
+	app.DeleteSelectedWorldEntry()
+	if len(app.WorldEntries.Peek()) != beforeWorlds {
+		t.Fatalf("expected world entry deleted")
+	}
+
+	// 3. Foreshadowing & Timeline CRUD
+	app.CreateForeshadowing()
+	app.FSFormTitle.Set("新伏笔测试")
+	app.SaveSelectedForeshadowing()
+	app.DeleteSelectedForeshadowing()
+
+	app.CreateTimelineEvent()
+	app.TLFormAnchor.Set("测试纪年")
+	app.TLFormEvent.Set("测试大事件")
+	app.SaveSelectedTimelineEvent()
+	app.DeleteSelectedTimelineEvent()
+
+	// 4. StyleGuide & TabooRule + Global Template + Cross-Book Copy
+	app.CreateStyleGuide()
+	app.StyleFormTitle.Set("短句节奏")
+	app.StyleFormContent.Set("打斗使用短句推进。")
+	app.SaveSelectedStyleGuide()
+
+	app.CreateTabooRule()
+	app.TabooFormTitle.Set("禁止无故降智")
+	app.TabooFormDesc.Set("反派与主角均应智商在线。")
+	app.SaveSelectedTabooRule()
+
+	// Save current book's rules to global templates and copy to a newly created book
+	app.OpenTemplateSyncDialog("style")
+	app.SaveCurrentToGlobalTemplates()
+	app.OpenTemplateSyncDialog("taboo")
+	app.SaveCurrentToGlobalTemplates()
+	app.TemplateSyncOpen.Set(false)
+
+	app.NewBookTitle.Set("跨书模板测试")
+	app.CreateNewBook()
+	app.OpenTemplateSyncDialog("style")
+	app.ImportSelectedTemplates(true)
+	if len(app.StyleGuides.Peek()) == 0 {
+		t.Fatal("expected style guides imported from global templates")
+	}
+	// Cross-book copy from seeded book
+	titles := app.otherBookTitles()
+	if len(titles) == 0 {
+		t.Fatal("expected other book available for cross-book copy")
+	}
+	app.OpenTemplateSyncDialog("taboo")
+	app.loadBookTemplateChoices("taboo", titles[0])
+	app.ImportSelectedTemplates(false)
+	if len(app.TabooRules.Peek()) == 0 {
+		t.Fatal("expected taboo rules copied from other book")
+	}
+	app.TemplateSyncOpen.Set(false)
+
+	// 5. Headless render across ALL 10 views + review/mention/template states with zero signal-write warnings
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	app.AIQuickOutput.Set("### 灵感建议\n- 可以让**林渊**在茶馆试探。\n\n> 注意食指状态。")
+	app.ReviewOpen.Set(true)
+	app.ReviewTitle.Set("文风规范体检（全章）")
+	app.ReviewConflicts.Set([]editor.ConflictItem{{Evidence: "节奏建议", Message: "可加强动作描写"}})
+	app.MentionItems.Set([]MentionCandidate{{Kind: "character", KindLabel: "角色", Name: "林渊", Subtitle: "筑基"}})
+	app.MentionOpen.Set(true)
+
+	allViews := []ViewKind{
+		ViewEditor, ViewBooks, ViewCharacters, ViewWorld,
+		ViewForeshadowing, ViewTimeline, ViewOutline,
+		ViewStyleGuide, ViewTaboos, ViewSettings,
+	}
+	for _, vk := range allViews {
+		app.ActiveView.Set(vk)
+		img := m.Render(app.View, 1280, 820, 1)
+		if img == nil || img.Bounds().Dx() != 1280 || img.Bounds().Dy() != 820 {
+			t.Fatalf("unexpected headless render for view %s: %+v", vk, img)
+		}
+	}
+	app.TemplateSyncOpen.Set(true)
+	if img := m.Render(app.View, 1280, 820, 1); img == nil {
+		t.Fatal("expected template sync dialog render")
+	}
+	app.TemplateSyncOpen.Set(false)
+
+	if strings.Contains(logBuf.String(), "writes a signal") {
+		t.Fatalf("unexpected mygo signal write warning during view render:\n%s", logBuf.String())
+	}
+}
+
+func TestSidebarFoldersCollapsedSummaryAndModalCRUD(t *testing.T) {
+	app, _ := newHeadlessApp(t)
+
+	// 1. Default folder states: only 卷章目录 expanded
+	if app.FolderWorldOpen.Peek() || app.FolderCharsOpen.Peek() || app.FolderFSOpen.Peek() || !app.FolderChaptersOpen.Peek() {
+		t.Fatalf("unexpected default folder states: world=%v chars=%v fs=%v chapters=%v",
+			app.FolderWorldOpen.Peek(), app.FolderCharsOpen.Peek(), app.FolderFSOpen.Peek(), app.FolderChaptersOpen.Peek())
+	}
+
+	// 2. Summary defaults to collapsed; chapter switch keeps it collapsed
+	if app.SummaryExpanded.Peek() {
+		t.Fatal("expected chapter summary collapsed by default")
+	}
+	app.SummaryExpanded.Set(true)
+	if chs := app.Chapters.Peek(); len(chs) > 0 {
+		app.selectChapter(chs[0].ID, false)
+	}
+	if app.SummaryExpanded.Peek() {
+		t.Fatal("expected chapter summary reset to collapsed when switching chapters")
+	}
+
+	// 3. Character modal create & edit (including ultra-long name/realm/bio)
+	beforeChars := len(app.Characters.Peek())
+	app.OpenCreateCharacterDialog()
+	if !app.CharDialogOpen.Peek() || app.CharDialogMode.Peek() != "create" {
+		t.Fatal("expected character create modal open")
+	}
+	app.CharFormName.Set("林恩·灰石（Lynn Greystone 超长测试名）")
+	app.CharFormRealm.Set("一阶·青铜级冒险者（公会注册 F 级）；穿越者隐藏身份")
+	app.CharFormState.Set("刚在边境城镇「灰渡口」的冒险者公会完成注册，领到一枚编号 4471 的铜牌徽章。")
+	app.CharFormBio.Set("## 人物经历\n- 穿越后蛰伏观察镇子。\n- **核心目标**：稳健发育。")
+	if !app.SubmitCharacterDialog() {
+		t.Fatal("expected character modal create submit succeed")
+	}
+	if app.CharDialogOpen.Peek() || len(app.Characters.Peek()) != beforeChars+1 {
+		t.Fatal("expected character modal closed and new character added")
+	}
+	app.OpenEditCharacterDialog()
+	app.CharFormRealm.Set("二阶·白银级冒险者")
+	if !app.SubmitCharacterDialog() || app.selectedCharacter().Realm != "二阶·白银级冒险者" {
+		t.Fatal("expected character edit modal submit to update realm")
+	}
+
+	// 4. World modal create & edit
+	beforeWorlds := len(app.WorldEntries.Peek())
+	app.OpenCreateWorldDialog()
+	app.WorldFormTitle.Set("灰渡口工会制度")
+	app.WorldFormCategory.Set("势力地理")
+	app.WorldFormContent.Set("- **F 级任务**：仅限采集与巡逻。")
+	if !app.SubmitWorldDialog() || len(app.WorldEntries.Peek()) != beforeWorlds+1 {
+		t.Fatal("expected world modal create succeed")
+	}
+	app.OpenEditWorldDialog()
+	app.WorldFormCategory.Set("核心设定")
+	if !app.SubmitWorldDialog() || app.selectedWorldEntry().Category != "核心设定" {
+		t.Fatal("expected world edit modal update")
+	}
+
+	// 5. Foreshadow modal create & edit
+	beforeFS := len(app.Foreshadows.Peek())
+	app.OpenCreateForeshadowDialog()
+	app.FSFormTitle.Set("编号 4471 铜牌秘密")
+	app.FSFormRule.Set("铜牌背面刻有旧帝国密文。")
+	if !app.SubmitForeshadowDialog() || len(app.Foreshadows.Peek()) != beforeFS+1 {
+		t.Fatal("expected foreshadow modal create succeed")
+	}
+	app.OpenEditForeshadowDialog()
+	app.FSFormStatus.Set(FSFilterProgressing)
+	if !app.SubmitForeshadowDialog() || app.Foreshadows.Peek()[beforeFS].Status != model.ForeshadowProgressing {
+		t.Fatal("expected foreshadow edit modal update")
+	}
+
+	// 6. Outline summary edit & Markdown display
+	if ch := app.currentChapter(); ch != nil {
+		app.selectOutlineChapter(ch.ID)
+		app.OutlineSummaryDraft.Set("### 关键转折\n- **林恩**完成首次试探。")
+		app.SaveOutlineChapterSummary()
+		if !strings.Contains(app.ChapterSummary.Peek(), "关键转折") {
+			t.Fatal("expected outline summary edit to sync to active chapter summary")
+		}
+	}
+
+	// 7. Render all 4 folders expanded, collapsed/expanded summary, outline, and all 3 dialogs
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	app.FolderWorldOpen.Set(true)
+	app.FolderCharsOpen.Set(true)
+	app.FolderFSOpen.Set(true)
+	app.FolderChaptersOpen.Set(true)
+
+	app.ActiveView.Set(ViewCharacters)
+	if img := m.Render(app.View, 1180, 760, 1); img == nil {
+		t.Fatal("expected characters view render")
+	}
+	app.CharDialogOpen.Set(true)
+	if img := m.Render(app.View, 1180, 760, 1); img == nil {
+		t.Fatal("expected character modal render")
+	}
+	app.CharDialogOpen.Set(false)
+
+	app.ActiveView.Set(ViewWorld)
+	app.WorldDialogOpen.Set(true)
+	if img := m.Render(app.View, 1180, 760, 1); img == nil {
+		t.Fatal("expected world modal render")
+	}
+	app.WorldDialogOpen.Set(false)
+
+	app.ActiveView.Set(ViewForeshadowing)
+	app.FSDialogOpen.Set(true)
+	if img := m.Render(app.View, 1180, 760, 1); img == nil {
+		t.Fatal("expected foreshadow modal render")
+	}
+	app.FSDialogOpen.Set(false)
+
+	app.ActiveView.Set(ViewOutline)
+	if img := m.Render(app.View, 1180, 760, 1); img == nil {
+		t.Fatal("expected outline view render")
+	}
+
+	app.ActiveView.Set(ViewEditor)
+	app.SummaryExpanded.Set(true)
+	app.SummaryEditing.Set(true)
+	if img := m.Render(app.View, 1180, 760, 1); img == nil {
+		t.Fatal("expected expanded/editing summary render")
+	}
+
+	if strings.Contains(logBuf.String(), "writes a signal") {
+		t.Fatalf("unexpected mygo signal write warning during view render:\n%s", logBuf.String())
+	}
+}

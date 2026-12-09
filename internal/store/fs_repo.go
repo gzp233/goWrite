@@ -651,6 +651,10 @@ func (r *FSRepo) SaveCharacter(bookDir string, c *model.Character) error {
 	return r.WriteFileAtomic(filepath.Join(r.BookDir(bookDir), "wiki", "characters", c.FileName), data)
 }
 
+func (r *FSRepo) DeleteCharacter(bookDir, fileName string) error {
+	return r.deleteWikiMarkdown(bookDir, "characters", fileName)
+}
+
 func (r *FSRepo) LoadWorldEntries(bookDir string) ([]*model.WorldEntry, error) {
 	dir := filepath.Join(r.BookDir(bookDir), "wiki", "world")
 	entries, err := r.readDir(dir)
@@ -694,6 +698,29 @@ func (r *FSRepo) SaveWorldEntry(bookDir string, w *model.WorldEntry) error {
 		return err
 	}
 	return r.WriteFileAtomic(filepath.Join(r.BookDir(bookDir), "wiki", "world", w.FileName), data)
+}
+
+func (r *FSRepo) DeleteWorldEntry(bookDir, fileName string) error {
+	return r.deleteWikiMarkdown(bookDir, "world", fileName)
+}
+
+func (r *FSRepo) deleteWikiMarkdown(bookDir, subdir, fileName string) error {
+	if !ValidComponent(bookDir) || !ValidComponent(fileName) || filepath.Ext(fileName) != ".md" {
+		return errors.New("小说目录或设定文件名无效")
+	}
+	root, err := os.OpenRoot(r.WorkspaceDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	rel := filepath.Join(bookDir, "wiki", subdir, fileName)
+	if err := root.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if r.OnWrite != nil {
+		r.OnWrite(filepath.Join(r.WorkspaceDir, rel))
+	}
+	return nil
 }
 
 func (r *FSRepo) LoadForeshadowing(bookDir string) ([]model.Foreshadowing, error) {
@@ -745,6 +772,58 @@ func (r *FSRepo) SaveConflictRules(bookDir string, list []model.ConflictRule) er
 		return err
 	}
 	return r.WriteFileAtomic(filepath.Join(r.BookDir(bookDir), "wiki", "conflict_rules.yaml"), data)
+}
+
+// LoadStyleGuides reads wiki/style_guide.yaml.
+func (r *FSRepo) LoadStyleGuides(bookDir string) ([]model.StyleGuide, error) {
+	path := filepath.Join(r.BookDir(bookDir), "wiki", "style_guide.yaml")
+	data, err := r.readFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var list []model.StyleGuide
+	if err := yaml.Unmarshal(data, &list); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+// SaveStyleGuides writes wiki/style_guide.yaml.
+func (r *FSRepo) SaveStyleGuides(bookDir string, list []model.StyleGuide) error {
+	data, err := yaml.Marshal(list)
+	if err != nil {
+		return err
+	}
+	return r.WriteFileAtomic(filepath.Join(r.BookDir(bookDir), "wiki", "style_guide.yaml"), data)
+}
+
+// LoadTabooRules reads wiki/taboos.yaml.
+func (r *FSRepo) LoadTabooRules(bookDir string) ([]model.TabooRule, error) {
+	path := filepath.Join(r.BookDir(bookDir), "wiki", "taboos.yaml")
+	data, err := r.readFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var list []model.TabooRule
+	if err := yaml.Unmarshal(data, &list); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+// SaveTabooRules writes wiki/taboos.yaml.
+func (r *FSRepo) SaveTabooRules(bookDir string, list []model.TabooRule) error {
+	data, err := yaml.Marshal(list)
+	if err != nil {
+		return err
+	}
+	return r.WriteFileAtomic(filepath.Join(r.BookDir(bookDir), "wiki", "taboos.yaml"), data)
 }
 
 func (r *FSRepo) LoadTimeline(bookDir string) ([]model.TimelineEvent, error) {

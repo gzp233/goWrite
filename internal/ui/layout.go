@@ -57,42 +57,95 @@ func (a *App) View() {
 				if !a.HasBooks.Get() && !a.Dirty.Get() {
 					return false
 				}
-				return a.SidebarOpen.Get() && !a.ZenMode.Get() && v != ViewBooks && v != ViewSettings
+				return !a.ZenMode.Get() && v != ViewBooks && v != ViewSettings
 			}, func() {
-				a.sidebarView()
+				a.activityRail()
 			})
 
-			m.Column().Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0)).Children(func() {
+			m.Box().Style(
+				s.Grow(1),
+				s.MinWidth(0),
+				s.MinHeight(0),
+				s.Height(s.Fill),
+			).Children(func() {
+				renderCenter := func() {
+					m.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.MinHeight(0)).Children(func() {
+						m.Dynamic(func() {
+							switch a.ActiveView.Get() {
+							case ViewBooks:
+								a.booksView()
+							case ViewCharacters:
+								a.charactersView()
+							case ViewWorld:
+								a.worldView()
+							case ViewForeshadowing:
+								a.foreshadowingView()
+							case ViewTimeline:
+								a.timelineView()
+							case ViewOutline:
+								a.outlineView()
+							case ViewStyleGuide:
+								a.styleGuideView()
+							case ViewTaboos:
+								a.tabooRulesView()
+							case ViewSettings:
+								a.settingsView()
+							default:
+								if !a.HasBooks.Get() {
+									a.booksView()
+									return
+								}
+								a.editorView()
+							}
+						})
+					})
+				}
+
 				m.Dynamic(func() {
-					switch a.ActiveView.Get() {
-					case ViewBooks:
-						a.booksView()
-					case ViewCharacters:
-						a.charactersView()
-					case ViewWorld:
-						a.worldView()
-					case ViewForeshadowing:
-						a.foreshadowingView()
-					case ViewTimeline:
-						a.timelineView()
-					case ViewOutline:
-						a.outlineView()
-					case ViewSettings:
-						a.settingsView()
+					v := a.ActiveView.Get()
+					hasBooks := a.HasBooks.Get()
+					zen := a.ZenMode.Get()
+					showSidebar := !zen && v != ViewBooks && v != ViewSettings &&
+						(hasBooks || a.Dirty.Get()) && a.SidebarOpen.Get()
+					showInspector := hasBooks && !zen && v == ViewEditor
+
+					switch {
+					case showSidebar && showInspector:
+						m.Split(a.SidebarWidth, func() {
+							a.sidebarView()
+						}, func() {
+							m.Split(a.InspectorWidth, renderCenter, func() {
+								a.inspectorView()
+							}).Second().
+								Gap(theme.CardGap).
+								Limits(m.SplitLimits{FirstMin: 360, SecondMin: 260, SecondMax: 560}).
+								Reset(340).
+								Style(s.Width(s.Fill), s.Height(s.Fill))
+						}).
+							Gap(theme.CardGap).
+							Limits(m.SplitLimits{FirstMin: 180, FirstMax: 420, SecondMin: 520}).
+							Reset(256).
+							Style(s.Width(s.Fill), s.Height(s.Fill))
+					case showSidebar:
+						m.Split(a.SidebarWidth, func() {
+							a.sidebarView()
+						}, renderCenter).
+							Gap(theme.CardGap).
+							Limits(m.SplitLimits{FirstMin: 180, FirstMax: 420, SecondMin: 420}).
+							Reset(256).
+							Style(s.Width(s.Fill), s.Height(s.Fill))
+					case showInspector:
+						m.Split(a.InspectorWidth, renderCenter, func() {
+							a.inspectorView()
+						}).Second().
+							Gap(theme.CardGap).
+							Limits(m.SplitLimits{FirstMin: 420, SecondMin: 260, SecondMax: 560}).
+							Reset(340).
+							Style(s.Width(s.Fill), s.Height(s.Fill))
 					default:
-						if !a.HasBooks.Get() {
-							a.booksView()
-							return
-						}
-						a.editorView()
+						renderCenter()
 					}
 				})
-			})
-
-			m.Show(func() bool {
-				return a.HasBooks.Get() && !a.ZenMode.Get() && a.ActiveView.Get() == ViewEditor
-			}, func() {
-				a.inspectorView()
 			})
 		})
 	})
@@ -107,6 +160,66 @@ func (a *App) View() {
 	a.unsavedChangesDialog()
 	a.updateInstallDialog()
 	a.exportDialog()
+	a.templateSyncDialog()
+	a.characterFormDialog()
+	a.worldFormDialog()
+	a.foreshadowFormDialog()
+}
+
+func (a *App) activityRail() {
+	tabs := []struct {
+		icon    string
+		tooltip string
+		kind    ViewKind
+	}{
+		{"✍", "正文写作", ViewEditor},
+		{"👤", "角色档案", ViewCharacters},
+		{"🌏", "世界观设定", ViewWorld},
+		{"🕸", "伏笔追踪表", ViewForeshadowing},
+		{"⏳", "时间线视图", ViewTimeline},
+		{"🗂", "卷章大纲", ViewOutline},
+		{"🎨", "文风参考", ViewStyleGuide},
+		{"🚫", "雷点规避", ViewTaboos},
+	}
+
+	m.Column().Style(
+		s.Width(48),
+		s.NoShrink(true),
+		s.Height(s.Fill),
+		s.Padding(8, 6),
+		s.Gap(6),
+		s.Align(s.Center),
+		s.Background(a.colors.BgCard),
+		s.BorderWidth(1),
+		s.BorderColor(a.colors.BorderSubtle),
+		s.Radius(theme.RadiusCard),
+	).Children(func() {
+		for _, tab := range tabs {
+			t := tab
+			m.Button(t.icon).
+				Tooltip(t.tooltip).
+				OnClick(func() { a.ActiveView.Set(t.kind) }).
+				Style(
+					s.Width(36),
+					s.Height(36),
+					s.Padding(0),
+					s.Radius(8),
+					s.Justify(s.Center),
+					s.FontSize(17),
+					s.Dynamic(func() s.Attr {
+						if a.ActiveView.Get() == t.kind {
+							return s.Of(
+								s.Background(a.colors.HighlightBg),
+								s.BorderWidth(1),
+								s.BorderColor(a.colors.AccentPrimary),
+								s.TextColor(a.colors.AccentPrimary),
+							)
+						}
+						return s.Of(s.TextColor(a.colors.TextSecondary))
+					}),
+				)
+		}
+	})
 }
 
 func (a *App) topBar() {
@@ -124,7 +237,7 @@ func (a *App) topBar() {
 		if a.IconBitmap != nil {
 			m.Image(a.IconBitmap).Style(s.Width(22), s.Height(22), s.Radius(5), s.NoShrink(true))
 		}
-		m.Text("GoWrite").Style(s.FontWeight(s.Bold), s.FontSize(15), s.TextColor(a.colors.TextPrimary))
+		m.Text("GoWrite").Style(a.uiHeading(), s.TextColor(a.colors.TextPrimary))
 		m.Button("📚 小说管理").OnClick(func() { a.ActiveView.Set(ViewBooks) })
 		m.Button("☰ 目录").OnClick(func() {
 			v := a.ActiveView.Peek()
@@ -154,7 +267,7 @@ func (a *App) topBar() {
 
 		m.Spacer()
 
-		m.Textf("字数 %d", a.WordCount).Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary))
+		m.Textf("字数 %d", a.WordCount).Style(a.uiCaption(), s.TextColor(a.colors.TextSecondary))
 		m.Button(a.SyncStatus).OnClick(func() { a.TriggerOSSSync() })
 		m.Show(func() bool { return len(a.Conflicts.Get()) > 0 }, func() {
 			m.Button("⚠ 冲突副本").OnClick(func() { a.ConflictOpen.Set(true) })
