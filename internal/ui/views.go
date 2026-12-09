@@ -502,7 +502,7 @@ func (a *App) settingsView() {
 			m.Column().Style(a.cardStyle(), s.Background(a.colors.BgBase)).Children(func() {
 				m.Text("云端增量同步（OSS / S3 / R2）").Style(s.FontWeight(s.Bold), s.FontSize(15))
 				settingRow("服务端点 (Endpoint)", func() {
-					m.TextInput(a.SettingOSSEndpoint).Placeholder("https://...").Style(s.Grow(1))
+					m.TextInput(a.SettingOSSEndpoint).Placeholder("域名或 HTTPS 地址").Style(s.Grow(1))
 				})
 				settingRow("存储桶 (Bucket)", func() {
 					m.TextInput(a.SettingOSSBucket).Style(s.Grow(1))

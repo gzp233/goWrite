@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -152,12 +153,70 @@ func TestS3KeysWithSpecialCharactersAreEncoded(t *testing.T) {
 	}
 }
 
-func TestS3ClientSignsRequest(t *testing.T) {
-	c := NewS3Client("https://s3.example.com", "gowrite", "us-east-1", "ak", "sk")
-	c.Now = func() time.Time { return time.Date(2026, 12, 8, 7, 0, 0, 0, time.UTC) }
-	u := c.objectURL("Book/085_断剑.md", nil)
-	if !strings.Contains(u, "/gowrite/Book/") {
-		t.Fatalf("unexpected object URL: %s", u)
+func TestS3ClientEndpointURLs(t *testing.T) {
+	const bucket = "gowrite-1250000000"
+	const bucketHost = bucket + ".cos.ap-guangzhou.myqcloud.com"
+	const escapedObject = "/Book/%E6%96%AD%E5%89%91.md"
+	for _, tt := range []struct {
+		name     string
+		endpoint string
+		wantBase string
+	}{
+		{"COS bucket domain without scheme", " " + bucketHost + "/ ", "https://" + bucketHost},
+		{"COS regional endpoint", "https://cos.ap-guangzhou.myqcloud.com", "https://" + bucketHost},
+		{"S3-compatible path-style endpoint", "s3.example.com/gateway", "https://s3.example.com/gateway/" + bucket},
+		{"explicit HTTP loopback", "http://localhost:9000", "http://localhost:9000/" + bucket},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := NewS3Client(tt.endpoint, bucket, "ap-guangzhou", "ak", "sk")
+			got, err := c.objectURL("", url.Values{"list-type": {"2"}, "prefix": {"test/"}})
+			if want := tt.wantBase + "?list-type=2&prefix=test%2F"; err != nil || got != want {
+				t.Fatalf("bucket list URL = %q, %v; want %q", got, err, want)
+			}
+			got, err = c.objectURL("Book/断剑.md", nil)
+			if want := tt.wantBase + escapedObject; err != nil || got != want {
+				t.Fatalf("object URL = %q, %v; want %q", got, err, want)
+			}
+		})
+	}
+
+	for _, endpoint := range []string{
+		"http://" + bucketHost,
+		"https:/" + bucketHost,
+		"other-1250000000.cos.ap-guangzhou.myqcloud.com",
+		bucketHost + "/Book/断剑.md",
+		bucketHost + "?",
+	} {
+		c := NewS3Client(endpoint, bucket, "ap-guangzhou", "ak", "sk")
+		if got, err := c.objectURL("", nil); err == nil {
+			t.Errorf("invalid endpoint %q accepted as %q", endpoint, got)
+		}
+	}
+}
+
+type storageTransportFunc func(*http.Request) (*http.Response, error)
+
+func (f storageTransportFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestCOSDeleteIfVersionSignsIfMatch(t *testing.T) {
+	const host = "gowrite-1250000000.cos.ap-guangzhou.myqcloud.com"
+	client := NewS3Client(host, "gowrite-1250000000", "ap-guangzhou", "ak", "sk")
+	for _, status := range []int{http.StatusNoContent, http.StatusPreconditionFailed} {
+		client.HTTPClient.Transport = storageTransportFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method != http.MethodDelete || req.URL.Host != host || req.URL.Path != "/test/Book/book.yaml" {
+				t.Fatalf("unexpected DELETE destination: %s %s", req.Method, req.URL)
+			}
+			if req.Header.Get("If-Match") != `"test-etag"` || !strings.Contains(req.Header.Get("Authorization"), "SignedHeaders=host;if-match;") {
+				t.Fatal("DELETE must sign and send the expected ETag")
+			}
+			return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+		})
+		err := client.DeleteIfVersion(context.Background(), "test/Book/book.yaml", "test-etag")
+		if status == http.StatusNoContent && err != nil || status == http.StatusPreconditionFailed && err == nil {
+			t.Errorf("DELETE returned %v for status %d", err, status)
+		}
 	}
 }
 
@@ -433,6 +492,47 @@ func (c unavailableBackup) PutIfVersion(ctx context.Context, key string, data []
 		return "", errors.New("backup unavailable")
 	}
 	return c.memRemote.PutIfVersion(ctx, key, data, etag)
+}
+
+func TestSyncDeletesBookAndKeepsCloudBackups(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	rem := newMemRemote()
+	engine := NewEngine(ws, rem)
+	engine.Prefix = "test"
+	files := map[string]string{"Book/book.yaml": "title: Book", "Book/chapters/a.md": "chapter"}
+	for key, contents := range files {
+		path := filepath.Join(ws, filepath.FromSlash(key))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := engine.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(ws, "Book")); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := engine.Sync(ctx)
+	if err != nil || len(rep.Trashed) != len(files) {
+		t.Fatalf("book deletion: %v, report %+v", err, rep)
+	}
+	for key, contents := range files {
+		if _, exists := rem.objs["test/"+key]; exists {
+			t.Errorf("unexpected original object %q", key)
+		}
+		backup := "test/.trash/" + digest([]byte(contents)) + "/" + key
+		if saved := string(rem.objs[backup].data); saved != contents {
+			t.Errorf("backup for %q = %q, want %q", key, saved, contents)
+		}
+	}
+	rep, err = engine.Sync(ctx)
+	if err != nil || len(rep.Trashed)+len(rep.Downloaded) != 0 {
+		t.Fatalf("repeated sync: %v, report %+v", err, rep)
+	}
 }
 
 func TestSyncRetainsRemoteOriginalWhenBackupFails(t *testing.T) {

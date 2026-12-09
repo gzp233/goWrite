@@ -51,6 +51,10 @@ type S3Client struct {
 }
 
 func NewS3Client(endpoint, bucket, region, ak, sk string) *S3Client {
+	endpoint = strings.TrimSpace(endpoint)
+	if endpoint != "" && !strings.Contains(endpoint, "://") {
+		endpoint = "https://" + endpoint
+	}
 	if region == "" {
 		region = "auto"
 	}
@@ -69,16 +73,55 @@ func (c *S3Client) Scope() string {
 	return c.Endpoint + "/" + c.Bucket + "\n" + c.Region
 }
 
-func (c *S3Client) objectURL(key string, query url.Values) string {
+func (c *S3Client) objectURL(key string, query url.Values) (string, error) {
+	endpoint, err := netpolicy.ParseURL(c.Endpoint)
+	if err != nil {
+		return "", err
+	}
+	if endpoint.ForceQuery || endpoint.RawQuery != "" || strings.HasSuffix(endpoint.Host, ":") ||
+		c.Bucket == "" || strings.ContainsFunc(c.Bucket, func(b rune) bool {
+		return !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-' || b == '.')
+	}) {
+		return "", errors.New("云存储服务端点或存储桶无效")
+	}
+
+	base := endpoint.String() + "/" + c.Bucket
+	if bucket, ok := cosEndpointBucket(endpoint.Hostname()); ok {
+		// COS requires bucket subdomains for newer buckets. A bucket endpoint
+		// from the console already includes the bucket name.
+		switch {
+		case bucket == "":
+			endpoint.Host = c.Bucket + "." + endpoint.Host
+		case bucket != c.Bucket:
+			return "", errors.New("腾讯云 COS 服务端点中的桶名与存储桶配置不一致")
+		}
+		if endpoint.Path != "" && endpoint.Path != "/" {
+			return "", errors.New("腾讯云 COS 服务端点请填写域名，勿包含对象路径")
+		}
+		base = endpoint.Scheme + "://" + endpoint.Host
+	}
 	esc := escapeS3Path(key)
-	base := fmt.Sprintf("%s/%s", c.Endpoint, c.Bucket)
 	if esc != "" {
 		base += "/" + esc
 	}
 	if len(query) > 0 {
-		return base + "?" + query.Encode()
+		base += "?" + query.Encode()
 	}
-	return base
+	return base, nil
+}
+
+// cosEndpointBucket recognizes Tencent COS service domains. A regional
+// endpoint has no bucket name in its host.
+func cosEndpointBucket(host string) (string, bool) {
+	service, ok := strings.CutSuffix(strings.ToLower(host), ".myqcloud.com")
+	if !ok {
+		return "", false
+	}
+	if region, ok := strings.CutPrefix(service, "cos."); ok {
+		return "", region != "" && !strings.Contains(region, ".")
+	}
+	bucket, region, ok := strings.Cut(service, ".cos.")
+	return bucket, ok && bucket != "" && region != "" && !strings.Contains(region, ".")
 }
 
 func escapeS3Path(key string) string {
@@ -117,16 +160,10 @@ func (c *S3Client) doSigned(ctx context.Context, method, key string, query url.V
 }
 
 func (c *S3Client) doSignedWithCondition(ctx context.Context, method, key string, query url.Values, body []byte, condition, value string) (*http.Response, error) {
-	endpoint, err := netpolicy.ParseURL(c.Endpoint)
+	fullURL, err := c.objectURL(key, query)
 	if err != nil {
 		return nil, err
 	}
-	if endpoint.RawQuery != "" || c.Bucket == "" || strings.ContainsFunc(c.Bucket, func(b rune) bool {
-		return !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-' || b == '.')
-	}) {
-		return nil, errors.New("云存储服务端点或存储桶无效")
-	}
-	fullURL := c.objectURL(key, query)
 	req, err := http.NewRequestWithContext(ctx, method, fullURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -326,9 +363,10 @@ func (c *S3Client) DeleteIfVersion(ctx context.Context, key string, etag string)
 		return err
 	}
 	host := strings.ToLower(endpoint.Hostname())
-	// Several compatible services silently ignore If-Match on DELETE. Only
-	// send destructive requests to the service that guarantees the check.
-	if !(strings.HasSuffix(host, ".amazonaws.com") || strings.HasSuffix(host, ".amazonaws.com.cn")) {
+	_, isCOS := cosEndpointBucket(host)
+	// COS's S3-compatible bucket API, like Amazon S3, rejects an If-Match
+	// DELETE with 412 when the ETag differs. Some other services ignore it.
+	if !isCOS && !strings.HasSuffix(host, ".amazonaws.com") && !strings.HasSuffix(host, ".amazonaws.com.cn") {
 		return errors.New("此云端服务的条件删除未获验证，云端原对象已保留")
 	}
 	resp, err := c.doSignedWithCondition(ctx, http.MethodDelete, key, nil, nil, "if-match", quoteETag(etag))
@@ -336,6 +374,9 @@ func (c *S3Client) DeleteIfVersion(ctx context.Context, key string, etag string)
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusPreconditionFailed {
+		return errors.New("云端对象在同步期间已更新，原对象已保留")
+	}
 	if resp.StatusCode >= 300 && resp.StatusCode != http.StatusNotFound {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return fmt.Errorf("s3 delete %s status %d: %s", key, resp.StatusCode, string(b))
