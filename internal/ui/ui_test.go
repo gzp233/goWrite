@@ -15,6 +15,7 @@ import (
 	"github.com/gzp233/goWrite/internal/editor"
 	"github.com/gzp233/goWrite/internal/model"
 	"github.com/gzp233/goWrite/internal/store"
+	"github.com/gzp233/goWrite/internal/updater"
 )
 
 func TestAppHeadlessRenderAndWorkflow(t *testing.T) {
@@ -564,5 +565,42 @@ func TestFinishingOldAICallKeepsCurrentCall(t *testing.T) {
 	})
 	if !applied || current.ctx.Err() == nil {
 		t.Fatal("current AI result should be applied before the request is finalized")
+	}
+}
+
+func TestUpdateInstallWaitsForUnsavedDraft(t *testing.T) {
+	app, cfg := newHeadlessApp(t)
+	cfg.SaveMode = config.SaveModeManualOnly
+	book := app.currentBook()
+	chapter := app.currentChapter()
+	chapterFile := filepath.Join(app.Repo.BookDir(book.DirName), "chapters", chapter.FileName)
+	app.Bridge.Doc.InsertText("安装更新前未保存的正文")
+	app.Dirty.Set(true)
+	staged := &updater.StagedUpdate{Version: "v1.0.0"}
+	app.ReadyUpdate.Set(staged)
+	app.UpdateConfirmOpen.Set(true)
+
+	started := false
+	app.StartUpdateInstall = func(update *updater.StagedUpdate) error {
+		raw, err := os.ReadFile(chapterFile)
+		if err != nil || !strings.Contains(string(raw), "安装更新前未保存的正文") || update != staged {
+			t.Fatalf("install was called before the correct draft was saved: %v", err)
+		}
+		started = true
+		return nil
+	}
+	app.ConfirmUpdateInstall()
+	if app.UpdateConfirmOpen.Peek() || !app.UnsavedOpen.Peek() || started {
+		t.Fatal("the update should pause while the draft still needs a decision")
+	}
+	app.ResolveUnsaved("cancel")
+	if started || !app.Dirty.Peek() {
+		t.Fatal("canceling the draft prompt should leave the draft and postpone the update")
+	}
+	app.UpdateConfirmOpen.Set(true)
+	app.ConfirmUpdateInstall()
+	app.ResolveUnsaved("save")
+	if !started || app.Dirty.Peek() {
+		t.Fatal("install should start after the draft is saved")
 	}
 }

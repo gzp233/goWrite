@@ -25,6 +25,25 @@ func (a *App) dialogPanelStyle(width float32) s.Attr {
 	)
 }
 
+func (a *App) updateInstallDialog() {
+	m.Dialog(a.UpdateConfirmOpen, func(panel m.Element) {
+		panel.Style(a.dialogPanelStyle(480))
+		m.Text(func() string {
+			if staged := a.ReadyUpdate.Get(); staged != nil {
+				return "GoWrite " + staged.Version + " 已下载"
+			}
+			return "更新已下载"
+		}).Style(s.FontSize(16), s.FontWeight(s.Bold))
+		m.Text("安装会关闭当前窗口。更新完成后将重新打开 GoWrite。").Style(
+			s.FontSize(13), s.TextColor(a.colors.TextSecondary),
+		)
+		m.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
+			m.Button("稍后").OnClick(func() { a.UpdateConfirmOpen.Set(false) })
+			m.PrimaryButton("安装并重启").Disabled(a.UpdateBusy.Get).OnClick(a.ConfirmUpdateInstall)
+		})
+	})
+}
+
 func (a *App) searchDialog() {
 	m.Dialog(a.SearchOpen, func(panel m.Element) {
 		panel.Style(a.dialogPanelStyle(640))

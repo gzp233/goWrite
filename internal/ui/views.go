@@ -530,9 +530,14 @@ func (a *App) settingsView() {
 				m.Checkbox(a.SettingAutoUpdate, "启动时自动检查 GitHub Releases 更新")
 				m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 					m.Text(a.UpdateStatus).Style(s.FontSize(12), s.TextColor(a.colors.TextSecondary), s.Grow(1))
-					m.Button("检查更新").OnClick(func() { a.CheckForUpdates(false) })
+					m.Button("检查更新").Disabled(a.UpdateBusy.Get).OnClick(func() { a.CheckForUpdates(false) })
 					m.Show(func() bool { return a.LatestRelease.Get() != nil }, func() {
-						m.PrimaryButton("下载更新").OnClick(func() { a.DownloadUpdate(a.LatestRelease.Peek()) })
+						m.PrimaryButton(func() string {
+							if staged, release := a.ReadyUpdate.Get(), a.LatestRelease.Get(); staged != nil && release != nil && staged.Version == release.Version {
+								return "安装更新"
+							}
+							return "下载更新"
+						}).Disabled(a.UpdateBusy.Get).OnClick(func() { a.DownloadUpdate(a.LatestRelease.Peek()) })
 					})
 				})
 				m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {

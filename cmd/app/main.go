@@ -2,6 +2,7 @@ package main
 
 import (
 	"log"
+	"os"
 	"path/filepath"
 	"runtime"
 
@@ -12,9 +13,13 @@ import (
 	"github.com/gzp233/goWrite/internal/config"
 	"github.com/gzp233/goWrite/internal/store"
 	appUI "github.com/gzp233/goWrite/internal/ui"
+	"github.com/gzp233/goWrite/internal/updater"
 )
 
 func main() {
+	if updater.RunInstallHelper(os.Args[1:]) {
+		return
+	}
 	cfgPath, err := config.UserConfigPath()
 	if err != nil {
 		cfgPath = "config.local.yaml"
@@ -57,6 +62,17 @@ func main() {
 	}
 	appUI.SetExternalChangeHandler(app)
 
+	var installation *updater.Installation
+	app.StartUpdateInstall = func(staged *updater.StagedUpdate) error {
+		plan, err := updater.StartInstallation(staged)
+		if err != nil {
+			return err
+		}
+		installation = plan
+		mygo.App.Quit()
+		return nil
+	}
+
 	mygo.App.SetName("GoWrite")
 	mygo.App.OnWindowAllClosed(func() {
 		if runtime.GOOS != "darwin" {
@@ -66,9 +82,22 @@ func main() {
 	mygo.App.OnBeforeQuit(func(event *mygo.QuitEvent) {
 		if !app.CanCloseEditor("关闭软件自动保存", mygo.App.Quit) {
 			event.PreventDefault()
-			return
 		}
+	})
+	mygo.App.OnQuitCanceled(func() {
+		if installation != nil {
+			installation.Cancel()
+			installation = nil
+			app.UpdateInstallCanceled()
+		}
+	})
+	mygo.App.OnQuit(func() {
 		app.StopBackground()
+		if installation != nil {
+			if err := installation.Approve(); err != nil {
+				log.Printf("approve update: %v", err)
+			}
+		}
 	})
 
 	mygo.App.WhenReady(func() {

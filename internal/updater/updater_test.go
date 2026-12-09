@@ -23,8 +23,10 @@ func TestSignedUpdateDownload(t *testing.T) {
 	for _, tc := range []struct {
 		name, servedManifest          string
 		signature, validPack, success bool
+		retry                         bool
 	}{
 		{name: "verified installer", servedManifest: valid, signature: true, validPack: true, success: true},
+		{name: "temporary service failure", servedManifest: valid, signature: true, validPack: true, success: true, retry: true},
 		{name: "changed installer", servedManifest: valid, signature: true},
 		{name: "changed checksum", servedManifest: valid + "# changed\n", signature: true, validPack: true},
 		{name: "missing signature", servedManifest: valid, validPack: true},
@@ -53,7 +55,11 @@ func TestSignedUpdateDownload(t *testing.T) {
 				case "/signature":
 					_, _ = w.Write(signature)
 				case "/installer":
-					installerRequests.Add(1)
+					attempt := installerRequests.Add(1)
+					if tc.retry && attempt == 1 {
+						w.WriteHeader(http.StatusGatewayTimeout)
+						return
+					}
 					if tc.validPack {
 						_, _ = w.Write(payload)
 					} else {
@@ -73,14 +79,17 @@ func TestSignedUpdateDownload(t *testing.T) {
 				t.Fatalf("Check: hasNew=%v info=%+v err=%v", hasNew, info, err)
 			}
 			stage := t.TempDir()
-			dest, err := up.DownloadToStaging(context.Background(), info, stage)
+			staged, err := up.Download(context.Background(), info, stage)
 			if tc.success {
 				if err != nil {
 					t.Fatal(err)
 				}
-				got, err := os.ReadFile(dest)
+				got, err := os.ReadFile(staged.file)
 				if err != nil || string(got) != string(payload) {
 					t.Fatalf("bad staged installer: %q %v", got, err)
+				}
+				if tc.retry && installerRequests.Load() != 2 {
+					t.Fatal("expected a single retry of the installer download")
 				}
 				return
 			}
@@ -126,7 +135,7 @@ func TestMatchPlatformInstaller(t *testing.T) {
 		{Name: "gowrite-0.2.0-windows-amd64-portable.zip", BrowserDownloadURL: "https://example.com/zip"},
 		{Name: "gowrite-setup-0.2.0-amd64.exe", BrowserDownloadURL: "https://example.com/setup.exe"},
 	}, "windows", "amd64")
-	if exeName != "gowrite-setup-0.2.0-amd64.exe" {
-		t.Fatalf("expected windows setup.exe match, got %q", exeName)
+	if exeName != "gowrite-0.2.0-windows-amd64-portable.zip" {
+		t.Fatalf("expected Windows portable update archive, got %q", exeName)
 	}
 }

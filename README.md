@@ -50,6 +50,8 @@ GoWrite 仅在确认支持按 ETag 条件删除的 Amazon S3 端点删除云端�
 
 ## 版本发布
 
+已支持自动安装的 GoWrite 版本会在更新包下载并通过验签后弹出确认。点击「安装并重启」后，GoWrite 会先处理未保存的稿件，再安装并重新打开。也可以选择「稍后」，在本次使用期间从系统配置继续安装。
+
 首次发布前，请在 GitHub Actions 中配置 Ed25519 密钥对。仓库变量 `GOWRITE_RELEASE_PUBLIC_KEY` 使用 Base64 编码的 SPKI DER 公钥，仓库密钥 `GOWRITE_RELEASE_SIGNING_KEY` 使用对应的 PEM 私钥。已安装的客户端使用构建时固定的公钥验签。首次升级到有验签能力的版本时，请手动下载安装包。
 
 安装包由 GitHub Actions 自动构建并发布至 [GitHub Releases](https://github.com/gzp233/goWrite/releases)，同时包含 macOS（`arm64` / `amd64` `.dmg`）与 Windows（`amd64` 安装包与便携压缩包）：

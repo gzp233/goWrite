@@ -6,6 +6,7 @@ import (
 
 	"github.com/gzp233/goWrite/internal/store"
 	"github.com/gzp233/goWrite/internal/theme"
+	"github.com/gzp233/goWrite/internal/updater"
 )
 
 // View renders the entire GoWrite layered-cards workspace.
@@ -15,7 +16,12 @@ func (a *App) View() {
 	a.syncWindowThemeAndSource()
 	a.startupOnce.Do(func() {
 		a.StartAutoSaveTimer()
-		if a.Cfg.Updater.AutoCheckOnStartup {
+		if status := updater.TakeInstallStatus(); status != "" {
+			ctx.Post(func() {
+				a.UpdateStatus.Set(status)
+				a.toast(status)
+			})
+		} else if a.Cfg.Updater.AutoCheckOnStartup {
 			ctx.Post(func() {
 				a.CheckForUpdates(a.Cfg.Updater.AutoDownload)
 			})
@@ -99,6 +105,7 @@ func (a *App) View() {
 	a.editBookDialog()
 	a.deleteBookDialog()
 	a.unsavedChangesDialog()
+	a.updateInstallDialog()
 	a.exportDialog()
 }
 

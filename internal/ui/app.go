@@ -162,6 +162,10 @@ type App struct {
 	SettingAutoUpdate   *m.Signal[bool]
 	UpdateStatus        *m.Signal[string]
 	LatestRelease       *m.Signal[*updater.ReleaseInfo]
+	ReadyUpdate         *m.Signal[*updater.StagedUpdate]
+	UpdateConfirmOpen   *m.Signal[bool]
+	UpdateBusy          *m.Signal[bool]
+	StartUpdateInstall  func(*updater.StagedUpdate) error
 
 	// Non-signal state guarded by main thread / mutex
 	Bridge        *editor.Bridge
@@ -181,9 +185,8 @@ type App struct {
 	wsMu   sync.Mutex
 	wsRoot string
 
-	syncRunning       bool
-	updateDownloading bool
-	localWrites       sync.Mutex
+	syncRunning bool
+	localWrites sync.Mutex
 
 	// historyDiffMu caches the history dialog diff so a repaint (scroll, hover,
 	// any signal read) does not recompute it. Keyed by snapshot ID plus both
@@ -493,6 +496,9 @@ func NewApp(cfg *config.Config, cfgPath string, repo *store.FSRepo, idx *store.S
 		SettingAutoUpdate:   m.NewSignal(cfg.Updater.AutoCheckOnStartup),
 		UpdateStatus:        m.NewSignal(fmt.Sprintf("当前版本 %s（仓库 %s）", updater.CurrentVersion, cfg.Updater.GitHubRepo)),
 		LatestRelease:       m.NewSignal[*updater.ReleaseInfo](nil),
+		ReadyUpdate:         m.NewSignal[*updater.StagedUpdate](nil),
+		UpdateConfirmOpen:   m.NewSignal(false),
+		UpdateBusy:          m.NewSignal(false),
 	}
 
 	a.Bridge = editor.NewBridge("", true, float32(cfg.EditorFontSize))
@@ -1406,11 +1412,16 @@ func (a *App) TriggerOSSSync() {
 }
 
 func (a *App) CheckForUpdates(autoDownload bool) {
+	if a.UpdateBusy.Peek() {
+		return
+	}
+	a.UpdateBusy.Set(true)
 	up := updater.New(a.Cfg.Updater.GitHubRepo)
 	a.UpdateStatus.Set("正在检查 GitHub Releases...")
 	go func() {
 		info, hasNew, err := up.Check(context.Background(), updater.CurrentVersion)
 		a.postUI(func() {
+			a.UpdateBusy.Set(false)
 			if err != nil {
 				a.UpdateStatus.Set("检查更新失败: " + err.Error())
 				return
@@ -1429,30 +1440,67 @@ func (a *App) CheckForUpdates(autoDownload bool) {
 }
 
 func (a *App) DownloadUpdate(info *updater.ReleaseInfo) {
-	if info == nil || a.updateDownloading {
+	if info == nil || a.UpdateBusy.Peek() {
 		return
 	}
-	cache, err := os.UserCacheDir()
+	if staged := a.ReadyUpdate.Peek(); staged != nil && staged.Version == info.Version {
+		a.UpdateConfirmOpen.Set(true)
+		return
+	}
+	staging, err := updater.CacheDir()
 	if err != nil {
 		a.UpdateStatus.Set("无法打开本机更新缓存: " + err.Error())
 		return
 	}
-	a.updateDownloading = true
+	a.UpdateBusy.Set(true)
 	up := updater.New(a.Cfg.Updater.GitHubRepo)
-	staging := filepath.Join(cache, "GoWrite", "updates")
 	a.UpdateStatus.Set("正在下载更新包 " + info.Version + "...")
 	go func() {
-		dest, err := up.DownloadToStaging(context.Background(), info, staging)
+		ctx, cancel := context.WithTimeout(context.Background(), 7*time.Minute)
+		defer cancel()
+		staged, err := up.Download(ctx, info, staging)
 		a.postUI(func() {
-			a.updateDownloading = false
+			a.UpdateBusy.Set(false)
 			if err != nil {
-				a.UpdateStatus.Set("下载失败: " + err.Error())
+				a.UpdateStatus.Set("下载失败，可重试：" + err.Error())
 				return
 			}
-			a.UpdateStatus.Set("已下载更新包至: " + dest)
-			a.toast("更新包已就绪: " + filepath.Base(dest))
+			a.ReadyUpdate.Peek().Discard()
+			a.ReadyUpdate.Set(staged)
+			a.UpdateStatus.Set(staged.Version + " 已下载并验证，可安装")
+			a.UpdateConfirmOpen.Set(true)
 		})
 	}()
+}
+
+func (a *App) ConfirmUpdateInstall() {
+	staged := a.ReadyUpdate.Peek()
+	if staged == nil || a.UpdateBusy.Peek() || a.StartUpdateInstall == nil {
+		return
+	}
+	if a.syncRunning {
+		a.toast("请等待云同步完成后再安装更新")
+		return
+	}
+	a.UpdateConfirmOpen.Set(false)
+	a.leaveDraft("安装更新前保存", func() {
+		if a.syncRunning {
+			a.toast("请等待云同步完成后再安装更新")
+			return
+		}
+		a.UpdateBusy.Set(true)
+		a.UpdateStatus.Set("正在关闭 GoWrite 并安装 " + staged.Version)
+		if err := a.StartUpdateInstall(staged); err != nil {
+			a.UpdateBusy.Set(false)
+			a.UpdateStatus.Set("无法开始安装：" + err.Error())
+			a.toast(a.UpdateStatus.Peek())
+		}
+	})
+}
+
+func (a *App) UpdateInstallCanceled() {
+	a.UpdateBusy.Set(false)
+	a.UpdateStatus.Set("安装已延后，可在系统配置中继续")
 }
 
 func (a *App) postUI(fn func()) {
