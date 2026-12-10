@@ -25,7 +25,7 @@ import (
 	"github.com/gzp233/goWrite/internal/store"
 )
 
-const CurrentVersion = "v0.2.1"
+const CurrentVersion = "v0.2.2"
 
 // releasePublicKey contains Base64-encoded Ed25519 SPKI DER pinned at build time.
 var releasePublicKey string
