@@ -290,6 +290,7 @@ type App struct {
 
 	syncRunning bool
 	localWrites sync.Mutex
+	ruleEditBase model.Rule
 
 	// historyDiffMu caches the history dialog diff so a repaint (scroll, hover,
 	// any signal read) does not recompute it. Keyed by snapshot ID plus both
@@ -461,6 +462,12 @@ func (a *App) applyExternalChange(bookDir string) {
 			_ = a.Index.Rebuild(a.Repo, bookDir)
 		}
 	}
+	if a.CurrentBookDir.Peek() == "" {
+		if _, err := a.Repo.LoadBook(bookDir); err == nil {
+			_ = a.loadBook(bookDir)
+		}
+		return
+	}
 	if a.CurrentBookDir.Peek() != bookDir {
 		return
 	}
@@ -469,11 +476,31 @@ func (a *App) applyExternalChange(bookDir string) {
 		a.toast("当前小说已被外部移除，编辑内容仍保留在窗口中")
 		return
 	}
+	a.CurrentBookName.Set(book.Title)
+	if chars, err := a.Repo.LoadCharacters(bookDir); err == nil {
+		a.Characters.Set(chars)
+	}
+	if worlds, err := a.Repo.LoadWorldEntries(bookDir); err == nil {
+		a.WorldEntries.Set(worlds)
+	}
+	if fss, err := a.Repo.LoadForeshadowing(bookDir); err == nil {
+		a.Foreshadows.Set(fss)
+	}
+	if tl, err := a.Repo.LoadTimeline(bookDir); err == nil {
+		a.Timeline.Set(tl)
+	}
+	if rules, err := a.Repo.LoadRules(bookDir); err == nil {
+		a.Rules.Set(rules)
+	}
 	chapters, err := a.Repo.LoadChapters(book)
+	if err == nil {
+		a.Chapters.Set(chapters)
+	}
+	a.refreshMasterDetailSelections()
 	if err != nil {
 		return
 	}
-	a.Chapters.Set(chapters)
+	a.refreshSnapshotCount()
 	active := a.currentChapter()
 	if active == nil || active.FileName != a.editorFile {
 		if a.editorFile != "" {
@@ -489,6 +516,31 @@ func (a *App) applyExternalChange(bookDir string) {
 		return
 	}
 	a.showChapter(active)
+}
+
+func (a *App) migrateLegacyBookHistories() error {
+	if a.Snaps == nil {
+		return nil
+	}
+	books, err := a.Repo.ListBooks()
+	if err != nil {
+		return err
+	}
+	idCounts := make(map[string]int, len(books))
+	for _, book := range books {
+		idCounts[book.ID]++
+	}
+	var failures []error
+	for _, book := range books {
+		err := a.Snaps.MigrateLegacyBook(book.DirName)
+		if idCounts[book.ID] == 1 {
+			err = errors.Join(err, a.Snaps.MigrateLegacySnapshotIDs(a.Repo, book))
+		}
+		if err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", book.DirName, err))
+		}
+	}
+	return errors.Join(failures...)
 }
 
 func (a *App) backupExternalChapter(bookDir, fileName string, raw []byte) error {
@@ -724,6 +776,9 @@ func NewApp(cfg *config.Config, cfgPath string, repo *store.FSRepo, idx *store.S
 
 	a.Bridge = editor.NewBridge("", true, float32(cfg.EditorFontSize))
 	a.wsRoot = cfg.WorkspaceDir
+	if err := a.migrateLegacyBookHistories(); err != nil {
+		a.toast("无法导入旧版历史副本: " + err.Error())
+	}
 	a.refreshBookStats()
 	if len(books) > 0 {
 		if err := a.loadBook(books[0].DirName); err != nil {
@@ -1081,16 +1136,6 @@ func (a *App) selectChapter(chapterID string, savePrevious bool) {
 func (a *App) showChapter(target *model.Chapter) {
 	a.CancelAICall()
 	a.editorBook, a.editorFile, a.editorRevision = a.CurrentBookDir.Peek(), target.FileName, target.DiskRevision
-	if book := a.currentBook(); book != nil {
-		duplicateBook := slices.ContainsFunc(a.Books.Peek(), func(other *model.Book) bool {
-			return other.DirName != book.DirName && other.ID == book.ID
-		})
-		if !duplicateBook {
-			if err := a.Snaps.ImportLegacy(book.DirName, target.FileName, book.ID, target.ID); err != nil {
-				a.toast("无法导入旧版历史副本: " + err.Error())
-			}
-		}
-	}
 	a.ReviewBusy.Set(false)
 	a.CheckBusyScope.Set("")
 	a.SummaryBusy.Set(false)
@@ -1861,6 +1906,10 @@ func (a *App) TriggerOSSSync() {
 		return
 	}
 	client := syncpkg.NewS3Client(oss.Endpoint, oss.Bucket, oss.Region, oss.AccessKeyID, oss.AccessKeySecret)
+	a.localWrites.Lock()
+	migrationErr := a.migrateLegacyBookHistories()
+	a.refreshSnapshotCount()
+	a.localWrites.Unlock()
 	eng := syncpkg.NewEngine(a.Cfg.WorkspaceDir, client)
 	eng.Prefix = oss.Prefix
 	eng.LocalMu = &a.localWrites
@@ -1885,14 +1934,17 @@ func (a *App) TriggerOSSSync() {
 			for book := range changed {
 				a.applyExternalChange(book)
 			}
-			if err != nil {
-				a.SyncStatus.Set("同步失败")
-				a.toast("云同步出错: " + err.Error())
-				return
-			}
 			if len(rep.Conflicts) > 0 {
-				a.SyncStatus.Set(fmt.Sprintf("⚠ %d 个冲突副本", len(rep.Conflicts)))
 				a.ConflictOpen.Set(true)
+			}
+			if migrationErr != nil {
+				err = errors.Join(err, fmt.Errorf("旧版历史导入失败: %w", migrationErr))
+			}
+			if err != nil {
+				a.SyncStatus.Set(fmt.Sprintf("同步有错误 (↑%d ↓%d)", len(rep.Uploaded), len(rep.Downloaded)))
+				a.toast("云同步出错: " + err.Error())
+			} else if len(rep.Conflicts) > 0 {
+				a.SyncStatus.Set(fmt.Sprintf("⚠ %d 个冲突副本", len(rep.Conflicts)))
 			} else if len(rep.Skipped) > 0 {
 				a.SyncStatus.Set(fmt.Sprintf("同步完成，已跳过 %d 个非稿件对象", len(rep.Skipped)))
 			} else {
@@ -2282,6 +2334,9 @@ func (a *App) OpenWorkspace(newDir string) error {
 	a.wsRoot = newDir
 	a.wsMu.Unlock()
 	a.Books.Set(books)
+	if err := a.migrateLegacyBookHistories(); err != nil {
+		a.toast("无法导入旧版历史副本: " + err.Error())
+	}
 	a.HasBooks.Set(len(books) > 0)
 	a.refreshBookStats()
 	for _, b := range books {
@@ -2411,6 +2466,8 @@ func (a *App) historyDiff(snapID, current, target string) []editor.DiffSegment {
 
 // restoreSnapshotContent backs up the current body and returns the snapshot content.
 func (a *App) RestoreSnapshot(snapID string) {
+	a.localWrites.Lock()
+	defer a.localWrites.Unlock()
 	book := a.currentBook()
 	ch := a.currentChapter()
 	if book == nil || ch == nil {

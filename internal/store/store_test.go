@@ -591,3 +591,136 @@ func TestAICacheStorePersistenceAndCleanup(t *testing.T) {
 		t.Fatalf("expected cleared AI cache after DeleteBook, got %+v err=%v", afterDel, err)
 	}
 }
+
+func TestBookHistoryInBookDirAndMigrations(t *testing.T) {
+	ws := t.TempDir()
+	repo := NewFSRepo(ws)
+	if err := repo.EnsureBootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	bookDir := "《天道破晓》"
+	hist := NewBookHistory(ws, 2)
+
+	// 1. Diff-only dedupe & cap inside <bookDir>/history/<chapterFile>.json.gz
+	if _, created, err := hist.CreateIfChanged(bookDir, "085_断剑与指痕.md", "manual", "body v1"); err != nil || !created {
+		t.Fatalf("create v1 failed: created=%v err=%v", created, err)
+	}
+	if _, created, err := hist.CreateIfChanged(bookDir, "085_断剑与指痕.md", "manual", "body v1"); err != nil || created {
+		t.Fatalf("duplicate body must not create snapshot: created=%v err=%v", created, err)
+	}
+	for _, body := range []string{"body v2", "body v3"} {
+		time.Sleep(2 * time.Millisecond)
+		if _, created, err := hist.CreateIfChanged(bookDir, "085_断剑与指痕.md", "auto", body); err != nil || !created {
+			t.Fatalf("create %s failed: created=%v err=%v", body, created, err)
+		}
+	}
+
+	histFile := filepath.Join(ws, bookDir, "history", "085_断剑与指痕.md.json.gz")
+	if _, err := os.Stat(histFile); err != nil {
+		t.Fatalf("expected single compressed history file at %s: %v", histFile, err)
+	}
+	list, err := hist.List(bookDir, "085_断剑与指痕.md")
+	if err != nil || len(list) != 2 || list[0].Content != "body v3" || list[1].Content != "body v2" {
+		t.Fatalf("unexpected history list: %+v err=%v", list, err)
+	}
+
+	// Restore backs up current body and returns selected snapshot content.
+	time.Sleep(2 * time.Millisecond)
+	restored, err := hist.Restore(bookDir, "085_断剑与指痕.md", list[1].ID, "unsaved current")
+	if err != nil || restored != "body v2" {
+		t.Fatalf("restore failed: got %q err=%v", restored, err)
+	}
+	afterRestore, err := hist.List(bookDir, "085_断剑与指痕.md")
+	if err != nil || len(afterRestore) != 2 || afterRestore[0].Content != "unsaved current" {
+		t.Fatalf("expected backup snapshot before restore, got %+v err=%v", afterRestore, err)
+	}
+
+	// 2. MigrateLegacyBook imports .cache/book-history/<bookDir>/ without overwriting existing history
+	legBookHist := legacyBookHistory(ws, 10)
+	if _, _, err := legBookHist.CreateIfChanged(bookDir, "012_破庙残剑.md", "legacy", "legacy 012"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := legBookHist.CreateIfChanged(bookDir, "085_断剑与指痕.md", "legacy", "stale overwrite"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := legBookHist.CreateIfChanged("GhostBook", "001.md", "legacy", "ghost"); err != nil {
+		t.Fatal(err)
+	}
+	if err := hist.MigrateLegacyBook(bookDir); err != nil {
+		t.Fatalf("MigrateLegacyBook failed: %v", err)
+	}
+	if err := hist.MigrateLegacyBook("GhostBook"); err != nil {
+		t.Fatalf("MigrateLegacyBook for deleted book failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "GhostBook")); !os.IsNotExist(err) {
+		t.Fatalf("MigrateLegacyBook must not recreate deleted book dir, err=%v", err)
+	}
+	migrated012, err := hist.List(bookDir, "012_破庙残剑.md")
+	if err != nil || len(migrated012) != 1 || migrated012[0].Content != "legacy 012" {
+		t.Fatalf("expected migrated 012 history, got %+v err=%v", migrated012, err)
+	}
+	still085, err := hist.List(bookDir, "085_断剑与指痕.md")
+	if err != nil || still085[0].Content != "unsaved current" {
+		t.Fatalf("existing history must not be overwritten by legacy migration: %+v err=%v", still085, err)
+	}
+
+	// 3. ImportLegacy from .cache/snapshots/<bookID>/<chapterID>/
+	oldSnaps := NewSnapshotStore(ws, 10)
+	if _, _, err := oldSnaps.CreateIfChanged("tiandao", "ch_040", "v010", "v0.1.0 body"); err != nil {
+		t.Fatal(err)
+	}
+	if err := hist.ImportLegacy(bookDir, "040_断崖血战.md", "tiandao", "ch_040"); err != nil {
+		t.Fatalf("ImportLegacy from snapshots failed: %v", err)
+	}
+	migrated040, err := hist.List(bookDir, "040_断崖血战.md")
+	if err != nil || len(migrated040) != 1 || migrated040[0].Content != "v0.1.0 body" || migrated040[0].ChapterID != "040_断崖血战.md" {
+		t.Fatalf("unexpected v0.1.0 imported history: %+v err=%v", migrated040, err)
+	}
+
+	// 4. DeleteBook cleans both <bookDir>/history and legacy .cache/book-history/<bookDir>
+	if err := hist.DeleteBook(bookDir); err != nil {
+		t.Fatalf("DeleteBook failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(ws, bookDir, "history")); !os.IsNotExist(err) {
+		t.Fatalf("expected <bookDir>/history removed, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(ws, ".cache", "book-history", bookDir)); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy .cache/book-history removed, err=%v", err)
+	}
+}
+
+func TestRepoSkipsConflictCopiesForCharactersAndWorld(t *testing.T) {
+	ws := t.TempDir()
+	repo := NewFSRepo(ws)
+	if err := repo.EnsureBootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	bookDir := "《天道破晓》"
+	charConflict := filepath.Join(repo.BookDir(bookDir), "wiki", "characters", "linyuan.conflict-20261210.md")
+	if err := os.WriteFile(charConflict, []byte("---\nid: linyuan_conflict\nname: 冲突角色\n---\n\n冲突"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	worldConflict := filepath.Join(repo.BookDir(bookDir), "wiki", "world", "magic_system.conflict-20261210.md")
+	if err := os.WriteFile(worldConflict, []byte("---\nid: magic_conflict\ntitle: 冲突设定\n---\n\n冲突"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	chars, err := repo.LoadCharacters(bookDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range chars {
+		if strings.Contains(c.FileName, ".conflict-") || c.ID == "linyuan_conflict" {
+			t.Fatalf("conflict character file should be skipped: %+v", c)
+		}
+	}
+	worlds, err := repo.LoadWorldEntries(bookDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range worlds {
+		if strings.Contains(w.FileName, ".conflict-") || w.ID == "magic_conflict" {
+			t.Fatalf("conflict world file should be skipped: %+v", w)
+		}
+	}
+}

@@ -52,6 +52,64 @@ func (a *App) syncMasterDetailSelections() {
 	}
 }
 
+func (a *App) refreshMasterDetailSelections() {
+	if !a.CharDialogOpen.Peek() {
+		chars := a.Characters.Peek()
+		cur := a.SelectedCharID.Peek()
+		if cur != "" && slices.ContainsFunc(chars, func(c *model.Character) bool { return c.ID == cur }) {
+			a.selectCharacterByID(cur)
+		} else if len(chars) > 0 {
+			a.selectCharacterByID(chars[0].ID)
+		} else {
+			a.selectCharacterByID("")
+		}
+	}
+	if !a.WorldDialogOpen.Peek() {
+		worlds := a.WorldEntries.Peek()
+		cur := a.SelectedWorldID.Peek()
+		if cur != "" && slices.ContainsFunc(worlds, func(w *model.WorldEntry) bool { return w.ID == cur }) {
+			a.selectWorldByID(cur)
+		} else if len(worlds) > 0 {
+			a.selectWorldByID(worlds[0].ID)
+		} else {
+			a.selectWorldByID("")
+		}
+	}
+	if !a.FSDialogOpen.Peek() {
+		fss := a.Foreshadows.Peek()
+		cur := a.SelectedForeshadowID.Peek()
+		if cur != "" && slices.ContainsFunc(fss, func(f model.Foreshadowing) bool { return f.ID == cur }) {
+			a.selectForeshadowByID(cur)
+		} else if len(fss) > 0 {
+			a.selectForeshadowByID(fss[0].ID)
+		} else {
+			a.selectForeshadowByID("")
+		}
+	}
+	if !a.TimelineEditing.Peek() {
+		tls := a.Timeline.Peek()
+		cur := a.SelectedTimelineID.Peek()
+		if cur != "" && slices.ContainsFunc(tls, func(t model.TimelineEvent) bool { return t.ID == cur }) {
+			a.selectTimelineByID(cur)
+		} else if len(tls) > 0 {
+			a.selectTimelineByID(tls[0].ID)
+		} else {
+			a.selectTimelineByID("")
+		}
+	}
+	if !a.RuleEditing.Peek() {
+		rules := a.Rules.Peek()
+		cur := a.SelectedRuleID.Peek()
+		if cur != "" && slices.ContainsFunc(rules, func(r model.Rule) bool { return r.ID == cur }) {
+			a.selectRuleByID(cur)
+		} else if len(rules) > 0 {
+			a.selectRuleByID(rules[0].ID)
+		} else {
+			a.selectRuleByID("")
+		}
+	}
+}
+
 func splitCSV(raw string) []string {
 	parts := strings.FieldsFunc(raw, func(r rune) bool {
 		return r == ',' || r == '，' || r == '、'

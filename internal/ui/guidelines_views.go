@@ -84,8 +84,10 @@ func labelToRuleSeverity(lbl string) string {
 func (a *App) selectRuleByID(id string) {
 	a.SelectedRuleID.Set(id)
 	a.RuleEditing.Set(false)
+	a.ruleEditBase = model.Rule{}
 	for _, r := range a.Rules.Peek() {
 		if r.ID == id {
+			a.ruleEditBase = r
 			a.RuleFormTitle.Set(r.Title)
 			a.RuleFormScope.Set(ruleScopeToLabel(r.EffectiveScope()))
 			a.RuleFormCategory.Set(r.Category)
@@ -120,7 +122,13 @@ func (a *App) CreateRule() {
 	if book == nil {
 		return
 	}
-	list := slices.Clone(a.Rules.Peek())
+	a.localWrites.Lock()
+	defer a.localWrites.Unlock()
+	list, err := a.Repo.LoadRules(book.DirName)
+	if err != nil {
+		a.toast("读取规则失败: " + err.Error())
+		return
+	}
 	scope := model.RuleScopeChapter
 	cat := "叙事文风"
 	if a.RuleScopeFilter.Peek() == "跨章规则" {
@@ -150,50 +158,98 @@ func (a *App) CreateRule() {
 
 func (a *App) SaveSelectedRule() {
 	book := a.currentBook()
-	idx := a.selectedRuleIndex()
-	if book == nil || idx < 0 {
+	base := a.ruleEditBase
+	if book == nil || base.ID == "" || base.ID != a.SelectedRuleID.Peek() {
 		return
 	}
-	title := strings.TrimSpace(a.RuleFormTitle.Peek())
-	if title == "" {
+	draft := model.Rule{
+		ID:          base.ID,
+		Title:       strings.TrimSpace(a.RuleFormTitle.Peek()),
+		Scope:       labelToRuleScope(a.RuleFormScope.Peek()),
+		Category:    strings.TrimSpace(a.RuleFormCategory.Peek()),
+		Severity:    labelToRuleSeverity(a.RuleFormSeverity.Peek()),
+		Enabled:     a.RuleFormEnabled.Peek(),
+		SourceNote:  strings.TrimSpace(a.RuleFormSource.Peek()),
+		Description: strings.TrimSpace(a.RuleFormDesc.Peek()),
+	}
+	if draft.Title == "" {
 		a.toast("规则标题不能为空")
 		return
 	}
-	scope := labelToRuleScope(a.RuleFormScope.Peek())
-	cat := strings.TrimSpace(a.RuleFormCategory.Peek())
-	if cat == "" {
-		if scope == model.RuleScopeCrossChapter {
-			cat = "跨章逻辑"
-		} else {
-			cat = "叙事文风"
+	base.Title = strings.TrimSpace(base.Title)
+	base.Category = strings.TrimSpace(base.Category)
+	base.SourceNote = strings.TrimSpace(base.SourceNote)
+	base.Description = strings.TrimSpace(base.Description)
+	if draft.Category == "" && draft.Category != base.Category {
+		draft.Category = "叙事文风"
+		if draft.Scope == model.RuleScopeCrossChapter {
+			draft.Category = "跨章逻辑"
 		}
 	}
-	list := slices.Clone(a.Rules.Peek())
-	r := list[idx]
-	r.Title = title
-	r.Scope = scope
-	r.Category = cat
-	r.Severity = labelToRuleSeverity(a.RuleFormSeverity.Peek())
-	r.Enabled = a.RuleFormEnabled.Peek()
-	r.SourceNote = strings.TrimSpace(a.RuleFormSource.Peek())
-	r.Description = strings.TrimSpace(a.RuleFormDesc.Peek())
-	list[idx] = r
+
+	a.localWrites.Lock()
+	defer a.localWrites.Unlock()
+	list, err := a.Repo.LoadRules(book.DirName)
+	if err != nil {
+		a.toast("读取规则失败: " + err.Error())
+		return
+	}
+	idx := slices.IndexFunc(list, func(r model.Rule) bool { return r.ID == base.ID })
+	if idx < 0 {
+		a.toast("这条规则已在外部删除，本地编辑仍保留在表单中")
+		return
+	}
+	current := list[idx]
+	if !mergeRuleField(base.Title, draft.Title, &current.Title) ||
+		!mergeRuleField(base.Scope, draft.Scope, &current.Scope) ||
+		!mergeRuleField(base.Category, draft.Category, &current.Category) ||
+		!mergeRuleField(base.Severity, draft.Severity, &current.Severity) ||
+		!mergeRuleField(base.Enabled, draft.Enabled, &current.Enabled) ||
+		!mergeRuleField(base.SourceNote, draft.SourceNote, &current.SourceNote) ||
+		!mergeRuleField(base.Description, draft.Description, &current.Description) {
+		a.toast("同一个规则字段已在外部修改，本地编辑仍保留在表单中")
+		return
+	}
+	list[idx] = current
 	if err := a.Repo.SaveRules(book.DirName, list); err != nil {
 		a.toast("保存规则失败: " + err.Error())
 		return
 	}
 	a.Rules.Set(list)
-	a.RuleEditing.Set(false)
-	a.toast("已保存规则「" + r.Title + "」")
+	a.selectRuleByID(current.ID)
+	a.toast("已保存规则「" + current.Title + "」")
+}
+
+func mergeRuleField[T comparable](base, draft T, current *T) bool {
+	if draft == base {
+		return true
+	}
+	if *current != base && *current != draft {
+		return false
+	}
+	*current = draft
+	return true
 }
 
 func (a *App) DeleteSelectedRule() {
 	book := a.currentBook()
-	idx := a.selectedRuleIndex()
-	if book == nil || idx < 0 {
+	id := a.SelectedRuleID.Peek()
+	if book == nil || id == "" {
 		return
 	}
-	list := slices.Clone(a.Rules.Peek())
+	a.localWrites.Lock()
+	defer a.localWrites.Unlock()
+	list, err := a.Repo.LoadRules(book.DirName)
+	if err != nil {
+		a.toast("读取规则失败: " + err.Error())
+		return
+	}
+	idx := slices.IndexFunc(list, func(r model.Rule) bool { return r.ID == id })
+	if idx < 0 {
+		a.Rules.Set(list)
+		a.selectRuleByID("")
+		return
+	}
 	removed := list[idx]
 	list = slices.Delete(list, idx, idx+1)
 	if err := a.Repo.SaveRules(book.DirName, list); err != nil {
@@ -265,7 +321,14 @@ func (a *App) ApplyExtractedRules() {
 		a.toast("请至少勾选一条要应用的规则")
 		return
 	}
-	merged, added := store.MergeRules(a.Rules.Peek(), selected, func() string {
+	a.localWrites.Lock()
+	defer a.localWrites.Unlock()
+	list, err := a.Repo.LoadRules(book.DirName)
+	if err != nil {
+		a.toast("读取规则失败: " + err.Error())
+		return
+	}
+	merged, added := store.MergeRules(list, selected, func() string {
 		return "rule_" + shortID()
 	})
 	if added == 0 {
@@ -415,7 +478,7 @@ func (a *App) rulesView() {
 									}
 									m.Column().Style(s.Width(s.Fill), s.Padding(8, 10), s.Radius(6), s.Background(a.colors.BgCard), s.BorderWidth(1), s.BorderColor(a.colors.BorderSubtle), s.Gap(4)).Children(func() {
 										m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
-											m.Button(prefix + it.Item.Title).OnClick(func() {
+											m.Button(prefix+it.Item.Title).OnClick(func() {
 												cur := slices.Clone(a.RuleExtractPreview.Peek())
 												cur[idx].Selected = !cur[idx].Selected
 												a.RuleExtractPreview.Set(cur)
@@ -450,14 +513,17 @@ func (a *App) rulesView() {
 				m.Dynamic(func() {
 					idx := a.selectedRuleIndex()
 					list := a.Rules.Get()
-					if idx < 0 || idx >= len(list) {
+					editing := a.RuleEditing.Get()
+					r := a.ruleEditBase
+					if idx >= 0 && idx < len(list) {
+						r = list[idx]
+					} else if !editing || r.ID == "" {
 						m.Column().Style(a.cardStyle(), s.Background(a.colors.BgBase)).Children(func() {
 							m.Text("请在左侧选择一条规则查看详情。").Style(a.uiBody(), s.TextColor(a.colors.TextSecondary))
 						})
 						return
 					}
-					r := list[idx]
-					if !a.RuleEditing.Get() {
+					if !editing {
 						enabledLabel := "已停用"
 						if r.Enabled {
 							enabledLabel = "已启用"
@@ -497,6 +563,9 @@ func (a *App) rulesView() {
 							m.Text("编辑规则："+r.Title).Style(a.uiHeading(), s.Grow(1)).Selectable()
 							m.Button("取消").OnClick(func() {
 								a.selectRuleByID(r.ID)
+								if a.selectedRuleIndex() < 0 {
+									a.refreshMasterDetailSelections()
+								}
 							}).Style(a.uiSmall())
 							m.PrimaryButton("保存修改").OnClick(func() { a.SaveSelectedRule() })
 						})
@@ -638,7 +707,14 @@ func (a *App) ImportSelectedTemplates(fromGlobal bool) {
 		a.toast("请先勾选要导入的规则")
 		return
 	}
-	merged, added := store.MergeRules(a.Rules.Peek(), src, func() string {
+	a.localWrites.Lock()
+	defer a.localWrites.Unlock()
+	list, err := a.Repo.LoadRules(book.DirName)
+	if err != nil {
+		a.toast("读取规则失败: " + err.Error())
+		return
+	}
+	merged, added := store.MergeRules(list, src, func() string {
 		return "rule_" + shortID()
 	})
 	if added == 0 {
@@ -725,7 +801,7 @@ func (a *App) templateSyncDialog() {
 									prefix = "☑ "
 								}
 								m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Padding(6, 8), s.Radius(6), s.Background(a.colors.BgCard)).Children(func() {
-									m.Button(prefix + it.Title).OnClick(func() {
+									m.Button(prefix+it.Title).OnClick(func() {
 										cur := slices.Clone(a.TemplateGlobalItems.Peek())
 										cur[idx].Selected = !cur[idx].Selected
 										a.TemplateGlobalItems.Set(cur)
@@ -773,7 +849,7 @@ func (a *App) templateSyncDialog() {
 									prefix = "☑ "
 								}
 								m.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Padding(6, 8), s.Radius(6), s.Background(a.colors.BgCard)).Children(func() {
-									m.Button(prefix + it.Title).OnClick(func() {
+									m.Button(prefix+it.Title).OnClick(func() {
 										cur := slices.Clone(a.TemplateBookItems.Peek())
 										cur[idx].Selected = !cur[idx].Selected
 										a.TemplateBookItems.Set(cur)

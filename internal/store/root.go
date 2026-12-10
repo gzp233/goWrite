@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -17,9 +18,8 @@ func ValidComponent(name string) bool {
 		!strings.ContainsAny(name, "/\\:*?\"<>|\x00") && filepath.IsLocal(name)
 }
 
-// ReadRootRegular reads a regular file without following a final symlink.
-// os.Root also confines all intermediate path resolution to the opened root.
-func ReadRootRegular(root *os.Root, name string, limit int64) ([]byte, error) {
+// OpenRootRegular opens a regular file without following symlinks.
+func OpenRootRegular(root *os.Root, name string) (*os.File, error) {
 	if err := checkRootParents(root, name); err != nil {
 		return nil, err
 	}
@@ -34,16 +34,31 @@ func ReadRootRegular(root *os.Root, name string, limit int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
 	opened, err := f.Stat()
 	if err != nil {
+		_ = f.Close()
 		return nil, err
 	}
 	if !opened.Mode().IsRegular() || !os.SameFile(before, opened) {
+		_ = f.Close()
 		return nil, fmt.Errorf("%s: 文件在读取前改变", name)
 	}
+	return f, nil
+}
+
+// ReadRootRegular reads a regular file without following symlinks.
+func ReadRootRegular(root *os.Root, name string, limit int64) ([]byte, error) {
+	f, err := OpenRootRegular(root, name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
 	if limit <= 0 {
 		return io.ReadAll(f)
+	}
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, err
 	}
 	if opened.Size() > limit {
 		return nil, fmt.Errorf("%s: 文件超过 %d 字节", name, limit)
@@ -58,6 +73,11 @@ func ReadRootRegular(root *os.Root, name string, limit int64) ([]byte, error) {
 // WriteRootAtomic creates an exclusive temporary sibling, then renames it
 // through the same root. check runs after staging and immediately before rename.
 func WriteRootAtomic(root *os.Root, name string, data []byte, check func() error) error {
+	return WriteRootAtomicFrom(root, name, bytes.NewReader(data), check)
+}
+
+// WriteRootAtomicFrom streams into a temporary sibling before replacing name.
+func WriteRootAtomicFrom(root *os.Root, name string, data io.Reader, check func() error) error {
 	if err := checkRootParents(root, name); err != nil {
 		return err
 	}
@@ -71,7 +91,7 @@ func WriteRootAtomic(root *os.Root, name string, data []byte, check func() error
 		return err
 	}
 	defer root.Remove(tmp)
-	_, writeErr := f.Write(data)
+	_, writeErr := io.Copy(f, data)
 	if err := errors.Join(writeErr, f.Close()); err != nil {
 		return err
 	}

@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,9 +12,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gzp233/goWrite/internal/store"
 )
 
 type memRemote struct {
@@ -33,9 +37,16 @@ func newMemRemote() *memRemote {
 
 func (m *memRemote) Scope() string { return m.scope }
 
-func (m *memRemote) PutIfVersion(ctx context.Context, key string, data []byte, etag string) (string, error) {
+func (m *memRemote) PutIfVersion(ctx context.Context, key string, body io.Reader, size int64, sha, etag string) (string, error) {
 	if m.objs[key].etag != etag {
 		return "", errors.New("version changed")
+	}
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return "", err
+	}
+	if int64(len(data)) != size || digest(data) != sha {
+		return "", errors.New("object does not match signed size and checksum")
 	}
 	return m.PutObject(ctx, key, data)
 }
@@ -57,12 +68,12 @@ func (m *memRemote) ListObjects(_ context.Context, prefix string) ([]RemoteObjec
 	return out, nil
 }
 
-func (m *memRemote) GetObject(_ context.Context, key string) ([]byte, string, error) {
+func (m *memRemote) OpenObject(_ context.Context, key string) (io.ReadCloser, string, error) {
 	v, ok := m.objs[key]
 	if !ok {
 		return nil, "", os.ErrNotExist
 	}
-	return append([]byte(nil), v.data...), v.etag, nil
+	return io.NopCloser(bytes.NewReader(v.data)), v.etag, nil
 }
 
 func (m *memRemote) PutObject(_ context.Context, key string, data []byte) (string, error) {
@@ -80,8 +91,19 @@ func (m *memRemote) DeleteObject(_ context.Context, key string) error {
 	return nil
 }
 
+func seedSyncBook(t *testing.T, workspace string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(workspace, "Book"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "Book", "book.yaml"), []byte("title: Book\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSyncEngineUploadDownloadAndConflictCopy(t *testing.T) {
 	ws := t.TempDir()
+	seedSyncBook(t, ws)
 	rem := newMemRemote()
 	eng := NewEngine(ws, rem)
 	eng.Prefix = "test"
@@ -103,8 +125,8 @@ func TestSyncEngineUploadDownloadAndConflictCopy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first sync failed: %v", err)
 	}
-	if len(rep.Uploaded) != 1 || rep.Uploaded[0] != "Book/chapters/085.md" {
-		t.Fatalf("expected 1 upload, got %+v", rep.Uploaded)
+	if !slices.Equal(rep.Uploaded, []string{"Book/book.yaml", "Book/chapters/085.md"}) {
+		t.Fatalf("expected book and chapter uploads, got %+v", rep.Uploaded)
 	}
 	if _, leaked := rem.objs["config.local.yaml"]; leaked {
 		t.Fatalf("config.local.yaml must never be uploaded")
@@ -241,7 +263,7 @@ func (p *pagedRemote) ListObjects(ctx context.Context, prefix string) ([]RemoteO
 // endpoint that truncates the first page, which is what S3/OSS do at 1000 keys.
 func TestS3ListObjectsFollowsPagination(t *testing.T) {
 	var pages int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := func(w http.ResponseWriter, r *http.Request) {
 		pages++
 		w.Header().Set("Content-Type", "application/xml")
 		if r.URL.Query().Get("continuation-token") == "" {
@@ -256,10 +278,14 @@ func TestS3ListObjectsFollowsPagination(t *testing.T) {
 			<IsTruncated>false</IsTruncated>
 			<Contents><Key>Book/002.md</Key><ETag>"e2"</ETag><Size>1</Size></Contents>
 		</ListBucketResult>`)
-	}))
-	defer srv.Close()
+	}
 
-	c := NewS3Client(srv.URL, "bucket", "us-east-1", "ak", "sk")
+	c := NewS3Client("https://s3.example.com", "bucket", "us-east-1", "ak", "sk")
+	c.HTTPClient.Transport = storageTransportFunc(func(req *http.Request) (*http.Response, error) {
+		recorder := httptest.NewRecorder()
+		handler(recorder, req)
+		return recorder.Result(), nil
+	})
 	objs, err := c.ListObjects(context.Background(), "")
 	if err != nil {
 		t.Fatalf("ListObjects: %v", err)
@@ -272,8 +298,54 @@ func TestS3ListObjectsFollowsPagination(t *testing.T) {
 	}
 }
 
+func TestS3StreamsSignedConditionalObjects(t *testing.T) {
+	ctx := context.Background()
+	c := NewS3Client("https://s3.example.com", "bucket", "us-east-1", "ak", "sk")
+	content := "附件内容"
+	sha := digest([]byte(content))
+	c.HTTPClient.Transport = storageTransportFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/bucket/test/Book/assets/cover.pdf" {
+			t.Fatalf("unexpected request path %q", req.URL.Path)
+		}
+		w := httptest.NewRecorder()
+		w.Header().Set("ETag", `"new"`)
+		switch req.Method {
+		case http.MethodPut:
+			defer req.Body.Close()
+			data, err := io.ReadAll(req.Body)
+			if err != nil || string(data) != content || req.ContentLength != int64(len(content)) ||
+				req.Header.Get("If-Match") != `"old"` || req.Header.Get("X-Amz-Content-Sha256") != sha ||
+				!strings.Contains(req.Header.Get("Authorization"), "SignedHeaders=host;if-match;x-amz-content-sha256;x-amz-date") {
+				t.Fatalf("unexpected signed PUT: %v, size=%d, body=%q, err=%v", req.Header, req.ContentLength, data, err)
+			}
+		case http.MethodGet:
+			if req.Header.Get("Accept-Encoding") != "identity" {
+				t.Fatal("download must preserve raw object bytes")
+			}
+			_, _ = io.WriteString(w, content)
+		default:
+			t.Fatalf("unexpected method %s", req.Method)
+		}
+		return w.Result(), nil
+	})
+	key := "test/Book/assets/cover.pdf"
+	if etag, err := c.PutIfVersion(ctx, key, strings.NewReader(content), int64(len(content)), sha, "old"); err != nil || etag != "new" {
+		t.Fatalf("put: etag=%q err=%v", etag, err)
+	}
+	body, etag, err := c.OpenObject(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer body.Close()
+	data, err := io.ReadAll(body)
+	if err != nil || etag != "new" || string(data) != content {
+		t.Fatalf("get: etag=%q data=%q err=%v", etag, data, err)
+	}
+}
+
 func TestSyncTrashsLocalFileDeletedRemotely(t *testing.T) {
 	ws := t.TempDir()
+	seedSyncBook(t, ws)
 	rem := newMemRemote()
 	eng := NewEngine(ws, rem)
 	eng.Prefix = "test"
@@ -334,6 +406,7 @@ func TestSyncRejectsKeysEscapingWorkspace(t *testing.T) {
 
 func TestSyncConflictIsNotRepeatedEveryPass(t *testing.T) {
 	ws := t.TempDir()
+	seedSyncBook(t, ws)
 	rem := newMemRemote()
 	eng := NewEngine(ws, rem)
 	eng.Prefix = "test"
@@ -376,6 +449,7 @@ func TestSyncConflictIsNotRepeatedEveryPass(t *testing.T) {
 
 func TestSyncForgetsKeysDeletedOnBothSides(t *testing.T) {
 	ws := t.TempDir()
+	seedSyncBook(t, ws)
 	rem := newMemRemote()
 	eng := NewEngine(ws, rem)
 	eng.Prefix = "test"
@@ -417,6 +491,7 @@ func TestSyncForgetsKeysDeletedOnBothSides(t *testing.T) {
 
 func TestSyncRefusesToActOnTruncatedListing(t *testing.T) {
 	ws := t.TempDir()
+	seedSyncBook(t, ws)
 	rem := newMemRemote()
 	eng := NewEngine(ws, rem)
 	eng.Prefix = "test"
@@ -455,6 +530,7 @@ func (c *truncatedClient) ListObjects(context.Context, string) ([]RemoteObject, 
 
 func TestSyncSkipsAppConfigAtWorkspaceRoot(t *testing.T) {
 	ws := t.TempDir()
+	seedSyncBook(t, ws)
 	rem := newMemRemote()
 	eng := NewEngine(ws, rem)
 	eng.Prefix = "test"
@@ -475,7 +551,7 @@ func TestSyncSkipsAppConfigAtWorkspaceRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rep.Uploaded) != 1 || rep.Uploaded[0] != "Book/chapters/a.md" {
+	if !slices.Equal(rep.Uploaded, []string{"Book/book.yaml", "Book/chapters/a.md"}) {
 		t.Fatalf("only the manuscript should sync, got %+v", rep.Uploaded)
 	}
 	for _, leaked := range []string{"config.export.yaml", "gowrite.log"} {
@@ -487,11 +563,11 @@ func TestSyncSkipsAppConfigAtWorkspaceRoot(t *testing.T) {
 
 type unavailableBackup struct{ *memRemote }
 
-func (c unavailableBackup) PutIfVersion(ctx context.Context, key string, data []byte, etag string) (string, error) {
+func (c unavailableBackup) PutIfVersion(ctx context.Context, key string, data io.Reader, size int64, sha, etag string) (string, error) {
 	if strings.Contains(key, "/.trash/") {
 		return "", errors.New("backup unavailable")
 	}
-	return c.memRemote.PutIfVersion(ctx, key, data, etag)
+	return c.memRemote.PutIfVersion(ctx, key, data, size, sha, etag)
 }
 
 func TestSyncDeletesBookAndKeepsCloudBackups(t *testing.T) {
@@ -535,6 +611,33 @@ func TestSyncDeletesBookAndKeepsCloudBackups(t *testing.T) {
 	}
 }
 
+func TestSyncPreservesBookMarkerWhenAConcurrentEditSurvives(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	seedSyncBook(t, ws)
+	chapter := filepath.Join(ws, "Book", "chapter.md")
+	if err := os.WriteFile(chapter, []byte("initial"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	remote := newMemRemote()
+	engine := NewEngine(ws, remote)
+	engine.Prefix = "test"
+	if _, err := engine.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = remote.PutObject(ctx, "test/Book/chapter.md", []byte("remote edit"))
+	if err := store.NewFSRepo(ws).ArchiveBook("Book"); err != nil {
+		t.Fatal(err)
+	}
+	report, err := engine.Sync(ctx)
+	if err != nil || !slices.Contains(report.Downloaded, "Book/book.yaml") {
+		t.Fatalf("book marker was not pulled back with the edit: %+v, %v", report, err)
+	}
+	if got, err := os.ReadFile(chapter); err != nil || string(got) != "remote edit" {
+		t.Fatalf("concurrent edit was not preserved: %q, %v", got, err)
+	}
+}
+
 func TestSyncRetainsRemoteOriginalWhenBackupFails(t *testing.T) {
 	ctx := context.Background()
 	ws := t.TempDir()
@@ -558,8 +661,8 @@ func TestSyncRetainsRemoteOriginalWhenBackupFails(t *testing.T) {
 	if _, err := eng.Sync(ctx); err == nil {
 		t.Fatal("expected an error when writing the backup")
 	}
-	if raw, _, err := remote.GetObject(ctx, "test/Book/book.yaml"); err != nil || string(raw) != "title: draft" {
-		t.Fatalf("remote original was not retained: %q, %v", raw, err)
+	if raw := remote.objs["test/Book/book.yaml"].data; string(raw) != "title: draft" {
+		t.Fatalf("remote original was not retained: %q", raw)
 	}
 }
 
@@ -613,5 +716,268 @@ func TestSyncWorkspaceLockCoversSeparateEngines(t *testing.T) {
 	}
 	if _, err := eng.Sync(context.Background()); err != nil {
 		t.Fatalf("the workspace should become available when the first lock closes: %v", err)
+	}
+}
+
+func TestSyncUploadsAndDownloadsAllNovelNonCacheFiles(t *testing.T) {
+	ctx := context.Background()
+	wsA := t.TempDir()
+	wsB := t.TempDir()
+	rem := newMemRemote()
+
+	novelFiles := map[string]string{
+		"Book/book.yaml":                "id: book_1\ntitle: 测试书\n",
+		"Book/timeline.yaml":            "- id: tl_1\n  event: 开篇\n",
+		"Book/chapters/001.md":          "---\nid: ch_1\n---\n\n正文",
+		"Book/wiki/rules.yaml":          "- id: r_1\n  title: 统一规则\n",
+		"Book/wiki/style_guide.yaml":    "- id: s_1\n  title: 旧文风\n",
+		"Book/wiki/taboos.yaml":         "- id: t_1\n  title: 旧禁忌\n",
+		"Book/wiki/foreshadowing.yaml":  "- id: fs_1\n  title: 伏笔一\n",
+		"Book/wiki/conflict_rules.yaml": "- id: cr_1\n  title: 冲突规则\n",
+		"Book/wiki/characters/hero.md":  "---\nid: hero\nname: 主角\n---\n\n简介",
+		"Book/wiki/world/magic.md":      "---\nid: magic\ntitle: 体系\n---\n\n设定",
+		"Book/history/001.md.json.gz":   "gzip-bytes",
+		"Book/notes/outline.txt":        "大纲笔记",
+		"Book/assets/cover.png":         "png-data",
+	}
+	for rel, content := range novelFiles {
+		p := filepath.Join(wsA, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	engA := NewEngine(wsA, rem)
+	engA.Prefix = "test"
+	repA, err := engA.Sync(ctx)
+	if err != nil {
+		t.Fatalf("sync A failed: %v", err)
+	}
+	if len(repA.Uploaded) != len(novelFiles) {
+		t.Fatalf("expected %d uploads, got %d (%+v)", len(novelFiles), len(repA.Uploaded), repA.Uploaded)
+	}
+	for rel := range novelFiles {
+		if !slices.Contains(repA.Uploaded, rel) {
+			t.Errorf("expected %q to be uploaded", rel)
+		}
+	}
+
+	engB := NewEngine(wsB, rem)
+	engB.Prefix = "test"
+	repB, err := engB.Sync(ctx)
+	if err != nil {
+		t.Fatalf("sync B failed: %v", err)
+	}
+	if len(repB.Downloaded) != len(novelFiles) {
+		t.Fatalf("expected %d downloads, got %d (%+v)", len(novelFiles), len(repB.Downloaded), repB.Downloaded)
+	}
+	for rel, want := range novelFiles {
+		got, err := os.ReadFile(filepath.Join(wsB, filepath.FromSlash(rel)))
+		if err != nil || string(got) != want {
+			t.Errorf("downloaded %q = %q (err=%v), want %q", rel, string(got), err, want)
+		}
+	}
+}
+
+func TestSyncExcludesLocalCacheHiddenConflictTempAndSecrets(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	seedSyncBook(t, ws)
+	rem := newMemRemote()
+
+	ignored := []string{
+		"Book/.cache/x.json",
+		"Book/.DS_Store",
+		"Book/.git/HEAD",
+		"Book/chapters/001.conflict-abc.md",
+		"Book/wiki/rules.yaml.tmp",
+		"Book/wiki/rules.yaml.swp",
+		"Book/wiki/rules.yaml~",
+		"Book/Thumbs.db",
+		"Book/desktop.ini",
+		"Book/config.local.yaml",
+		"Book/config.yaml",
+		"Book/secrets.yaml",
+		".cache/index.db",
+		".cache/index.db-wal",
+		".cache/ai-cache/Book/001.md.json",
+		"config.export.yaml",
+		"exports/outline.txt",
+	}
+	for _, rel := range ignored {
+		p := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("ignored"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = rem.PutObject(ctx, "test/"+rel, []byte("remote-ignored"))
+	}
+	validPath := filepath.Join(ws, "Book", "wiki", "rules.yaml")
+	if err := os.MkdirAll(filepath.Dir(validPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(validPath, []byte("- id: r1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := NewEngine(ws, rem)
+	eng.Prefix = "test"
+	rep, err := eng.Sync(ctx)
+	if err != nil {
+		t.Fatalf("sync failed: %v", err)
+	}
+	if !slices.Equal(rep.Uploaded, []string{"Book/book.yaml", "Book/wiki/rules.yaml"}) {
+		t.Fatalf("expected only book metadata and rules uploaded, got %+v", rep.Uploaded)
+	}
+	if len(rep.Downloaded) != 0 {
+		t.Fatalf("expected 0 downloads for ignored remote keys, got %+v", rep.Downloaded)
+	}
+	if len(rep.Skipped) != len(ignored) {
+		t.Fatalf("expected %d remote ignored keys skipped, got %d (%+v)", len(ignored), len(rep.Skipped), rep.Skipped)
+	}
+}
+
+func TestSyncLargeAttachmentAndRulesRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	source, target := t.TempDir(), t.TempDir()
+	seedSyncBook(t, source)
+	attachment := "Book/assets/reference.pdf"
+	rules := "Book/wiki/rules.yaml"
+	for key, data := range map[string][]byte{
+		attachment: bytes.Repeat([]byte("PDF attachment..."), (32<<20)/len("PDF attachment...")+1),
+		rules:      []byte("- id: r1\n  title: 创作规则\n"),
+	} {
+		name := filepath.Join(source, filepath.FromSlash(key))
+		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	remote := newMemRemote()
+	upload := NewEngine(source, remote)
+	upload.Prefix = "test"
+	if report, err := upload.Sync(ctx); err != nil || !slices.Contains(report.Uploaded, attachment) || !slices.Contains(report.Uploaded, rules) {
+		t.Fatalf("upload failed: %+v, %v", report, err)
+	}
+	download := NewEngine(target, remote)
+	download.Prefix = "test"
+	if report, err := download.Sync(ctx); err != nil || !slices.Contains(report.Downloaded, attachment) || !slices.Contains(report.Downloaded, rules) {
+		t.Fatalf("download failed: %+v, %v", report, err)
+	}
+	for _, key := range []string{attachment, rules} {
+		actual, err := os.ReadFile(filepath.Join(target, filepath.FromSlash(key)))
+		if err != nil || !bytes.Equal(actual, remote.objs["test/"+key].data) {
+			t.Fatalf("downloaded %s has incorrect content: %v", key, err)
+		}
+	}
+	for _, workspace := range []string{source, target} {
+		files, err := filepath.Glob(filepath.Join(workspace, ".cache", ".sync-object-*"))
+		if err != nil || len(files) > 0 {
+			t.Fatalf("transfer files remained: %v, %v", files, err)
+		}
+	}
+}
+
+func TestSyncPreservesUnrelatedDirectoryWithRemoteBookName(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	seedSyncBook(t, ws)
+	notes := filepath.Join(ws, "exports", "local.txt")
+	if err := os.Mkdir(filepath.Dir(notes), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(notes, []byte("local"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	remote := newMemRemote()
+	_, _ = remote.PutObject(ctx, "test/exports/book.yaml", []byte("title: Remote novel"))
+	_, _ = remote.PutObject(ctx, "test/exports/local.txt", []byte("remote"))
+	engine := NewEngine(ws, remote)
+	engine.Prefix = "test"
+	report, err := engine.Sync(ctx)
+	if err == nil || !slices.Equal(report.Uploaded, []string{"Book/book.yaml"}) || len(report.Downloaded) != 0 {
+		t.Fatalf("expected only the independent book to sync: %+v, %v", report, err)
+	}
+	if got, err := os.ReadFile(notes); err != nil || string(got) != "local" {
+		t.Fatalf("unrelated notes were modified: %q, %v", got, err)
+	}
+}
+
+type noDeleteRemote struct {
+	*memRemote
+	t *testing.T
+}
+
+func (r *noDeleteRemote) DeleteIfVersion(_ context.Context, key, _ string) error {
+	r.t.Fatalf("unexpected DeleteIfVersion called for %s", key)
+	return errors.New("unexpected delete")
+}
+
+func TestSyncBookHistoryUpdatesSingleFileWithoutRemoteDelete(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+	rem := &noDeleteRemote{memRemote: newMemRemote(), t: t}
+	if err := os.MkdirAll(filepath.Join(ws, "Book"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "Book", "book.yaml"), []byte("id: b1\ntitle: Book\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	hist := store.NewBookHistory(ws, 2)
+	for _, body := range []string{"v1", "v2"} {
+		time.Sleep(2 * time.Millisecond)
+		if _, _, err := hist.CreateIfChanged("Book", "001.md", "save", body); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	eng := NewEngine(ws, rem)
+	eng.Prefix = "test"
+	rep1, err := eng.Sync(ctx)
+	if err != nil {
+		t.Fatalf("first sync failed: %v", err)
+	}
+	if !slices.Contains(rep1.Uploaded, "Book/history/001.md.json.gz") {
+		t.Fatalf("expected history file uploaded, got %+v", rep1.Uploaded)
+	}
+
+	// Exceed MaxSnapshots (2) -> prunes oldest inside the same archive file, no DeleteIfVersion.
+	for _, body := range []string{"v3", "v4"} {
+		time.Sleep(2 * time.Millisecond)
+		if _, _, err := hist.CreateIfChanged("Book", "001.md", "save", body); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rep2, err := eng.Sync(ctx)
+	if err != nil {
+		t.Fatalf("second sync failed: %v", err)
+	}
+	if len(rep2.Uploaded) != 1 || rep2.Uploaded[0] != "Book/history/001.md.json.gz" {
+		t.Fatalf("expected updated single history file uploaded, got %+v", rep2.Uploaded)
+	}
+	if len(rep2.Trashed) != 0 {
+		t.Fatalf("expected no remote deletions, got %+v", rep2.Trashed)
+	}
+
+	// Sync down to a second workspace and verify capped history list.
+	ws2 := t.TempDir()
+	eng2 := NewEngine(ws2, rem)
+	eng2.Prefix = "test"
+	if _, err := eng2.Sync(ctx); err != nil {
+		t.Fatalf("sync to ws2 failed: %v", err)
+	}
+	hist2 := store.NewBookHistory(ws2, 2)
+	list, err := hist2.List("Book", "001.md")
+	if err != nil || len(list) != 2 || list[0].Content != "v4" || list[1].Content != "v3" {
+		t.Fatalf("unexpected synced history on ws2: %+v err=%v", list, err)
 	}
 }

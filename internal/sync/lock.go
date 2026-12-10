@@ -11,6 +11,13 @@ func lockWorkspace(root *os.Root) (*os.File, error) {
 	if err := root.MkdirAll(".cache", 0o700); err != nil {
 		return nil, err
 	}
+	cache, err := root.Lstat(".cache")
+	if err != nil {
+		return nil, err
+	}
+	if !cache.IsDir() {
+		return nil, errors.New("同步缓存必须是实际目录")
+	}
 	file, err := root.OpenFile(filepath.Join(".cache", "sync.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err

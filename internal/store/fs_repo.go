@@ -620,7 +620,7 @@ func (r *FSRepo) LoadCharacters(bookDir string) ([]*model.Character, error) {
 	}
 	var out []*model.Character
 	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") || strings.Contains(ent.Name(), ".conflict-") {
 			continue
 		}
 		raw, err := r.readFile(filepath.Join(dir, ent.Name()))
@@ -666,7 +666,7 @@ func (r *FSRepo) LoadWorldEntries(bookDir string) ([]*model.WorldEntry, error) {
 	}
 	var out []*model.WorldEntry
 	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") || strings.Contains(ent.Name(), ".conflict-") {
 			continue
 		}
 		raw, err := r.readFile(filepath.Join(dir, ent.Name()))

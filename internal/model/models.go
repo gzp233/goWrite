@@ -153,7 +153,7 @@ type TabooRule struct {
 	SourceNote  string `yaml:"source_note,omitempty" json:"source_note,omitempty"`
 }
 
-// Snapshot represents a per-chapter history copy stored under .cache/snapshots/.
+// Snapshot represents a per-chapter history copy stored under <book>/history/<chapter>.json.gz.
 type Snapshot struct {
 	ID        string `json:"id"`
 	ChapterID string `json:"chapter_id"`

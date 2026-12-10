@@ -1,7 +1,6 @@
 package sync
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -29,9 +28,9 @@ type RemoteObject struct {
 type StorageClient interface {
 	Scope() string
 	ListObjects(ctx context.Context, prefix string) ([]RemoteObject, error)
-	GetObject(ctx context.Context, key string) ([]byte, string, error)
+	OpenObject(ctx context.Context, key string) (io.ReadCloser, string, error)
 	// An empty version means the object must not already exist.
-	PutIfVersion(ctx context.Context, key string, data []byte, etag string) (string, error)
+	PutIfVersion(ctx context.Context, key string, data io.Reader, size int64, sha256, etag string) (string, error)
 	DeleteIfVersion(ctx context.Context, key string, etag string) error
 }
 
@@ -64,7 +63,7 @@ func NewS3Client(endpoint, bucket, region, ak, sk string) *S3Client {
 		Region:          region,
 		AccessKeyID:     ak,
 		AccessKeySecret: sk,
-		HTTPClient:      &http.Client{Timeout: 20 * time.Second},
+		HTTPClient:      &http.Client{},
 		Now:             func() time.Time { return time.Now().UTC() },
 	}
 }
@@ -155,27 +154,29 @@ func awsURIEscape(s string, encodeSlash bool) string {
 	return b.String()
 }
 
-func (c *S3Client) doSigned(ctx context.Context, method, key string, query url.Values, body []byte) (*http.Response, error) {
-	return c.doSignedWithCondition(ctx, method, key, query, body, "", "")
-}
-
-func (c *S3Client) doSignedWithCondition(ctx context.Context, method, key string, query url.Values, body []byte, condition, value string) (*http.Response, error) {
+func (c *S3Client) doSigned(ctx context.Context, method, key string, query url.Values, body io.Reader, size int64, payloadHash, condition, value string) (*http.Response, error) {
 	fullURL, err := c.objectURL(key, query)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, method, fullURL, bytes.NewReader(body))
+	if size == 0 && body != nil {
+		body = http.NoBody
+	}
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, body)
 	if err != nil {
 		return nil, err
 	}
+	req.ContentLength = size
 	now := c.Now().UTC()
 	amzDate := now.Format("20060102T150405Z")
 	dateStamp := now.Format("20060102")
 
-	sum := sha256.Sum256(body)
-	payloadHash := hex.EncodeToString(sum[:])
+	if payloadHash == "" {
+		payloadHash = digest(nil)
+	}
 
 	req.Header.Set("Host", req.URL.Host)
+	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Set("x-amz-date", amzDate)
 	req.Header.Set("x-amz-content-sha256", payloadHash)
 	if condition != "" {
@@ -270,18 +271,22 @@ func (c *S3Client) ListObjects(ctx context.Context, prefix string) ([]RemoteObje
 		if token != "" {
 			q.Set("continuation-token", token)
 		}
-		resp, err := c.doSigned(ctx, http.MethodGet, "", q, nil)
+		pageCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		resp, err := c.doSigned(pageCtx, http.MethodGet, "", q, nil, 0, "", "", "")
 		if err != nil {
+			cancel()
 			return nil, err
 		}
 		if resp.StatusCode >= 300 {
 			b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 			resp.Body.Close()
+			cancel()
 			return nil, fmt.Errorf("s3 list status %d: %s", resp.StatusCode, string(b))
 		}
 		var parsed listBucketResult
 		decodeErr := xml.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&parsed)
 		resp.Body.Close()
+		cancel()
 		if decodeErr != nil {
 			return nil, decodeErr
 		}
@@ -317,32 +322,25 @@ type listBucketResult struct {
 	NextContinuationToken string `xml:"NextContinuationToken"`
 }
 
-func (c *S3Client) GetObject(ctx context.Context, key string) ([]byte, string, error) {
-	resp, err := c.doSigned(ctx, http.MethodGet, key, nil, nil)
+func (c *S3Client) OpenObject(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	resp, err := c.doSigned(ctx, http.MethodGet, key, nil, nil, 0, "", "", "")
 	if err != nil {
 		return nil, "", err
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		_ = resp.Body.Close()
 		return nil, "", fmt.Errorf("s3 get %s status %d: %s", key, resp.StatusCode, string(b))
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxObjectBytes+1))
-	if err != nil {
-		return nil, "", err
-	}
-	if len(data) > maxObjectBytes {
-		return nil, "", fmt.Errorf("云端对象超过 %d 字节", maxObjectBytes)
-	}
-	return data, strings.Trim(resp.Header.Get("ETag"), `"`), nil
+	return resp.Body, strings.Trim(resp.Header.Get("ETag"), `"`), nil
 }
 
-func (c *S3Client) PutIfVersion(ctx context.Context, key string, data []byte, etag string) (string, error) {
+func (c *S3Client) PutIfVersion(ctx context.Context, key string, data io.Reader, size int64, sha256, etag string) (string, error) {
 	condition, value := "if-none-match", "*"
 	if etag != "" {
 		condition, value = "if-match", quoteETag(etag)
 	}
-	resp, err := c.doSignedWithCondition(ctx, http.MethodPut, key, nil, data, condition, value)
+	resp, err := c.doSigned(ctx, http.MethodPut, key, nil, data, size, sha256, condition, value)
 	if err != nil {
 		return "", err
 	}
@@ -369,7 +367,9 @@ func (c *S3Client) DeleteIfVersion(ctx context.Context, key string, etag string)
 	if !isCOS && !strings.HasSuffix(host, ".amazonaws.com") && !strings.HasSuffix(host, ".amazonaws.com.cn") {
 		return errors.New("此云端服务的条件删除未获验证，云端原对象已保留")
 	}
-	resp, err := c.doSignedWithCondition(ctx, http.MethodDelete, key, nil, nil, "if-match", quoteETag(etag))
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	resp, err := c.doSigned(ctx, http.MethodDelete, key, nil, nil, 0, "", "if-match", quoteETag(etag))
 	if err != nil {
 		return err
 	}

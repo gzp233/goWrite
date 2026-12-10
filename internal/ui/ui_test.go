@@ -2,6 +2,7 @@ package ui
 
 import (
 	"bytes"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -985,4 +986,177 @@ func TestSidebarFoldersCollapsedSummaryAndModalCRUD(t *testing.T) {
 	if strings.Contains(logBuf.String(), "writes a signal") {
 		t.Fatalf("unexpected mygo signal write warning during view render:\n%s", logBuf.String())
 	}
+}
+
+func TestApplyExternalChangeReloadsAllBookDataAndRespectsOpenEdits(t *testing.T) {
+	app, _ := newHeadlessApp(t)
+	book := app.currentBook()
+	ch := app.currentChapter()
+	if book == nil || ch == nil {
+		t.Fatal("expected initial book and chapter")
+	}
+	dir := book.DirName
+	newChapter, err := app.Repo.CreateChapter(book, book.Volumes[0].ID, "云端新增章")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Write external updates to rules, foreshadowing, character, world, timeline, book meta, and chapter history.
+	if err := app.Repo.SaveRules(dir, []model.Rule{{
+		ID: "r_sync", Title: "远端同步规则", Scope: model.RuleScopeCrossChapter, Severity: "high", Enabled: true, Description: "必须同步",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Repo.SaveForeshadowing(dir, []model.Foreshadowing{{
+		ID: "fs_sync", Title: "远端同步伏笔", Status: model.ForeshadowPlanted, PlantedChapter: newChapter.ID, Rule: "远端规则",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Repo.SaveCharacter(dir, &model.Character{
+		ID: "char_sync", FileName: "char_sync.md", Name: "远端角色", Bio: "同步测试",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Repo.SaveWorldEntry(dir, &model.WorldEntry{
+		ID: "world_sync", FileName: "world_sync.md", Title: "远端世界观", Category: "地理", Content: "同步设定",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Repo.SaveTimeline(dir, []model.TimelineEvent{{
+		ID: "tl_sync", Anchor: "新历元年", Event: "远端事件", ChapterID: newChapter.ID,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	updatedBook := *book
+	updatedBook.Title = "《天道破晓·云端版》"
+	if err := app.Repo.SaveBook(&updatedBook); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := app.Snaps.CreateIfChanged(dir, ch.FileName, "远端同步快照", "云端快照正文"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open the rule form and simulate active editing; external reload must not clobber RuleFormTitle.
+	app.RuleEditing.Set(true)
+	app.RuleFormTitle.Set("正在编辑中的本地规则")
+
+	app.applyExternalChange(dir)
+
+	if app.CurrentBookName.Peek() != "《天道破晓·云端版》" {
+		t.Fatalf("expected updated book title, got %q", app.CurrentBookName.Peek())
+	}
+	if got := app.Rules.Peek(); len(got) != 1 || got[0].ID != "r_sync" {
+		t.Fatalf("expected reloaded rules, got %+v", got)
+	}
+	if app.RuleFormTitle.Peek() != "正在编辑中的本地规则" {
+		t.Fatalf("open rule editing form must not be clobbered, got %q", app.RuleFormTitle.Peek())
+	}
+	if got := app.Foreshadows.Peek(); len(got) != 1 || got[0].ID != "fs_sync" {
+		t.Fatalf("expected reloaded foreshadows, got %+v", got)
+	}
+	if app.FSFormTitle.Peek() != "远端同步伏笔" {
+		t.Fatalf("expected foreshadow detail selection refreshed, got %q", app.FSFormTitle.Peek())
+	}
+	if !containsCharID(app.Characters.Peek(), "char_sync") {
+		t.Fatalf("expected reloaded character char_sync, got %+v", app.Characters.Peek())
+	}
+	if !containsWorldID(app.WorldEntries.Peek(), "world_sync") {
+		t.Fatalf("expected reloaded world entry world_sync, got %+v", app.WorldEntries.Peek())
+	}
+	if got := app.Timeline.Peek(); len(got) != 1 || got[0].ID != "tl_sync" {
+		t.Fatalf("expected reloaded timeline, got %+v", got)
+	}
+	label := app.chapterSelectLabelByID(newChapter.ID)
+	if label == "" || app.FSFormPlantedChapter.Peek() != label || app.TLFormChapter.Peek() != label {
+		t.Fatalf("new chapter link %q missing: foreshadowing=%q timeline=%q", label, app.FSFormPlantedChapter.Peek(), app.TLFormChapter.Peek())
+	}
+	if app.SnapshotCount.Peek() != 1 || len(app.HistoryList.Peek()) != 1 || app.HistoryList.Peek()[0].Content != "云端快照正文" {
+		t.Fatalf("expected chapter history refreshed even when chapter body is unchanged, count=%d list=%+v", app.SnapshotCount.Peek(), app.HistoryList.Peek())
+	}
+}
+
+func TestSaveRuleMergesIndependentChangesAndKeepsConflictingDraft(t *testing.T) {
+	app, _ := newHeadlessApp(t)
+	dir := app.currentBook().DirName
+	base := model.Rule{ID: "rule_sync", Title: "初稿标题", Description: "初稿细则", Scope: model.RuleScopeChapter, Severity: "warn", Enabled: true}
+	if err := app.Repo.SaveRules(dir, []model.Rule{base}); err != nil {
+		t.Fatal(err)
+	}
+	app.applyExternalChange(dir)
+	app.selectRuleByID(base.ID)
+	app.RuleEditing.Set(true)
+	app.RuleFormTitle.Set("本地标题")
+
+	remote := base
+	remote.Description = "云端细则"
+	if err := app.Repo.SaveRules(dir, []model.Rule{remote}); err != nil {
+		t.Fatal(err)
+	}
+	app.applyExternalChange(dir)
+	app.SaveSelectedRule()
+	list, err := app.Repo.LoadRules(dir)
+	if err != nil || len(list) != 1 || list[0].Title != "本地标题" || list[0].Description != remote.Description {
+		t.Fatalf("independent changes were not merged: %+v, %v", list, err)
+	}
+
+	app.RuleEditing.Set(true)
+	app.RuleFormTitle.Set("第二次本地修改")
+	remote.Title = "同字段的云端修改"
+	if err := app.Repo.SaveRules(dir, []model.Rule{remote}); err != nil {
+		t.Fatal(err)
+	}
+	// Save can run before the sync completion notification reaches the UI.
+	app.SaveSelectedRule()
+	list, err = app.Repo.LoadRules(dir)
+	if err != nil || len(list) != 1 || list[0].Title != remote.Title || !app.RuleEditing.Peek() || app.RuleFormTitle.Peek() != "第二次本地修改" {
+		t.Fatalf("conflict lost an edit: disk=%+v err=%v draft=%q", list, err, app.RuleFormTitle.Peek())
+	}
+}
+
+func TestPreSyncMigrationIncludesUnopenedChapterAndDoesNotResurrectHistory(t *testing.T) {
+	app, _ := newHeadlessApp(t)
+	book := app.currentBook()
+	chapter, err := app.Repo.CreateChapter(book, book.Volumes[0].ID, "未打开的章节")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := store.NewSnapshotStore(app.Repo.WorkspaceDir, 10)
+	if _, _, err := legacy.CreateIfChanged(book.ID, chapter.ID, "legacy", "旧版历史正文"); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.migrateLegacyBookHistories(); err != nil {
+		t.Fatal(err)
+	}
+	list, err := app.Snaps.List(book.DirName, chapter.FileName)
+	if err != nil || len(list) != 1 || list[0].Content != "旧版历史正文" {
+		t.Fatalf("unopened chapter history was not migrated: %+v, %v", list, err)
+	}
+	archive := filepath.Join(app.Repo.BookDir(book.DirName), "history", chapter.FileName+".json.gz")
+	if err := os.Remove(archive); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.migrateLegacyBookHistories(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(archive); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("deleted archive reappeared after migration: %v", err)
+	}
+}
+
+func containsCharID(list []*model.Character, id string) bool {
+	for _, c := range list {
+		if c.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func containsWorldID(list []*model.WorldEntry, id string) bool {
+	for _, w := range list {
+		if w.ID == id {
+			return true
+		}
+	}
+	return false
 }
